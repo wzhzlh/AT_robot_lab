@@ -4,8 +4,7 @@ import torch
 from isaaclab.managers import ManagerTermBase
 from isaaclab.utils.math import quat_apply
 
-from .phase_observations import DogW1Phase, moving_command
-from .rewards import phase_gait_targets
+from .commands import moving_command
 
 # Shared with the mesh generator: one group contains four flat annular tires.
 TIRE_OUTER_RADIUS = 0.275
@@ -159,7 +158,7 @@ class TireTraversalTracker:
 
 
 class TireObstacleClimbReward(ManagerTermBase):
-    """One bounded response per wheel/tire/episode, sharing the observation clock."""
+    """One bounded response per wheel/tire/episode."""
 
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
@@ -197,7 +196,6 @@ class TireObstacleClimbReward(ManagerTermBase):
         self.initialized = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
         self.env_ids = torch.arange(env.num_envs, device=env.device)[:, None]
         self.wheel_ids = torch.arange(4, device=env.device)[None, :]
-        self.clock = DogW1Phase(cfg, env)
 
     def reset(self, env_ids=None):
         ids = slice(None) if env_ids is None else env_ids
@@ -207,17 +205,13 @@ class TireObstacleClimbReward(ManagerTermBase):
         self.earned[ids] = 0.0
         self.direction[ids] = 0.0
         self.initialized[ids] = False
-        self.clock.reset(env_ids)
 
     def __call__(self, env, asset_cfg, joint_cfg, sensor_cfg, command_name,
-                 cycle_time, stop_cycle_time, stop_duration, translation_threshold, yaw_threshold,
-                 stance_ratio, phase_offset=0.5, approach_distance=0.12, ahead_only=True,
+                 translation_threshold, approach_distance=0.12, ahead_only=True,
                  response_duration=0.8, reward_budget=0.4, speed_reference=22.0,
                  wheel_radius=0.0765, speed_weight=0.6, lift_weight=2.0,
                  lift_clearance=0.03, lift_std=0.05, progress_threshold=0.02,
-                 progress_reference=0.2, contact_threshold=1.0, slip_std=0.3, phase_lift=True, command_speed_target=False):
-        self.clock(env, command_name, cycle_time, stop_cycle_time, stop_duration,
-                   translation_threshold, yaw_threshold)
+                 progress_reference=0.2, contact_threshold=1.0, slip_std=0.3, command_speed_target=False):
         terrain = env.scene.terrain
         centers = self.centers[terrain.terrain_levels, terrain.terrain_types] + terrain.env_origins[:, None, :2]
         tires = (centers[:, :, None, :] + self.offsets[None, None, :, :]).flatten(1, 2)
@@ -284,12 +278,8 @@ class TireObstacleClimbReward(ManagerTermBase):
         bottom = positions[..., 2] - env.scene.env_origins[:, 2:3] - wheel_radius
         target = TIRE_HEIGHT + lift_clearance
         lift_score = torch.exp(-((bottom - target) / lift_std).square())
-        if phase_lift:
-            stance, envelope = phase_gait_targets(self.clock.phase, stance_ratio, 1.0, phase_offset, 0.0)
-            lift = lift_score * (~stance) * envelope
-        else:
-            # Lift only the wheel approaching this tire. Release after reaching its center.
-            lift = lift_score * (~contact) * (along <= 0.)
+        # Release lift guidance once this wheel reaches the tire center.
+        lift = lift_score * (~contact) * (along <= 0.)
         raw = (speed_weight * drive + lift_weight * lift) * active
         # Budget is integrated per wheel before the mean and outer RewardTerm weight.
         duration = self.time_left.clamp(0.0, env.step_dt)

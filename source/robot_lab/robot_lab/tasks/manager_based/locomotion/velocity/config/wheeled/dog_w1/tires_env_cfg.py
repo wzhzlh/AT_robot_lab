@@ -6,7 +6,7 @@ import trimesh
 
 import isaaclab.terrains as terrain_gen
 import robot_lab.tasks.manager_based.locomotion.velocity.mdp as mdp  # noqa: F401
-from isaaclab.managers import ObservationGroupCfg as ObsGroup, ObservationTermCfg as ObsTerm
+from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import RewardTermCfg as RewTerm, SceneEntityCfg
 from isaaclab.terrains.trimesh import mesh_terrains
@@ -22,10 +22,9 @@ from robot_lab.tasks.manager_based.locomotion.velocity.velocity_env_cfg import (
 )
 
 from .actions import DogW1WheelVelocityActionCfg
-from .commands import DogW1TiresVelocityCommand
+from .commands import STOP_COMMAND_PARAMS, DogW1TiresVelocityCommand
 from .observations import dog_w1_joint_pos_scale, dog_w1_joint_vel_scale, joint_pos_rel_without_wheel
-from .phase_observations import DogW1Phase
-from .rewards import PhaseContactReward, PhaseSwingClearance, standing_contact, lateral_velocity_error, wheel_ground_slip, stationary_wheel_velocity, base_height_above_support_l2
+from .rewards import wheel_support, standing_contact, lateral_velocity_error, wheel_ground_slip, stationary_wheel_velocity, base_height_above_support_l2
 from .rewards import standing_joint_velocity, standing_base_velocity
 from .tires_traversal import (
     tire_rolling_progress, tire_standing_posture, TireObstacleClimbReward, TireTraversalReward, TIRE_OUTER_RADIUS, TIRE_INNER_RADIUS, TIRE_SPACING, TIRE_HEIGHT,
@@ -145,22 +144,10 @@ DOG_W1_TIRE_ARRAY_TERRAIN_CFG = TireTerrainGeneratorCfg(
 )
 
 
-def tires_phase_term():
-    return ObsTerm(
-        func=DogW1Phase,
-        params={
-            "command_name": "base_velocity", "cycle_time": 0.5, "stop_cycle_time": 0.5,
-            "stop_duration": 0.5, "translation_threshold": 0.05, "yaw_threshold": 0.05,
-        },
-        clip=(-1.0, 1.0), scale=1.0,
-    )
-
-
 @configclass
 class ATDogDogW1TiresPolicyCfg(ObsGroup):
-    # 59 values: phase(2), angular velocity(3), gravity(3), commands(3),
+    # 57 values: angular velocity(3), gravity(3), commands(3),
     # joint positions(16, wheel angles masked), joint velocities(16), actions(16).
-    phase = tires_phase_term()
     base_ang_vel = ObservationsCfg.PolicyCfg().base_ang_vel
     projected_gravity = ObservationsCfg.PolicyCfg().projected_gravity
     velocity_commands = ObservationsCfg.PolicyCfg().velocity_commands
@@ -173,8 +160,7 @@ class ATDogDogW1TiresPolicyCfg(ObsGroup):
 
 @configclass
 class ATDogDogW1TiresCriticCfg(ObsGroup):
-    # Same ordering as dog2: privileged velocity first, phase after actions.
-    # Retain ATDog's proprioceptive critic, now 62 values including phase.
+    # 60 values: privileged base velocity(3), then the policy terms.
     base_lin_vel = ObservationsCfg.CriticCfg().base_lin_vel
     base_ang_vel = ObservationsCfg.CriticCfg().base_ang_vel
     projected_gravity = ObservationsCfg.CriticCfg().projected_gravity
@@ -182,7 +168,6 @@ class ATDogDogW1TiresCriticCfg(ObsGroup):
     joint_pos = ObservationsCfg.CriticCfg().joint_pos
     joint_vel = ObservationsCfg.CriticCfg().joint_vel
     actions = ObservationsCfg.CriticCfg().actions
-    phase = tires_phase_term()
     enable_corruption = False
     concatenate_terms = True
 
@@ -262,8 +247,7 @@ def tires_configure_task_reward_values(cfg):
     rewards.wheel_vel_zero_cmd_l2.func = stationary_wheel_velocity
     rewards.wheel_vel_zero_cmd_l2.params = {
         "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.wheel_joint_names, preserve_order=True),
-        **{key: cfg.observations.policy.phase.params[key]
-           for key in ("command_name", "translation_threshold", "yaw_threshold")},
+        **STOP_COMMAND_PARAMS,
     }
     rewards.wheel_vel_variance.weight = 0.0  # 不强制四轮同速，转向需要差速
     rewards.wheel_vel_variance.params["asset_cfg"].joint_names = cfg.wheel_joint_names
@@ -284,26 +268,23 @@ def tires_configure_task_reward_values(cfg):
     rewards.track_lin_vel_xy_exp.weight = 80.0  # xy 线速度跟踪主奖励
     rewards.track_ang_vel_z_exp.weight = 75.0  # 偏航角速度跟踪奖励
 
-    # --- 步态：旧的腾空/足高项关闭，统一由相位目标驱动 ---
-    rewards.feet_air_time.weight = 0.0  # 由相位接触目标取代
+    # --- 轮端接触和落地奖励 ---
+    rewards.feet_air_time.weight = 0.0  # 抬腿由障碍专用奖励引导
     rewards.feet_air_time.params["threshold"] = 0.35
     rewards.feet_air_time.params["sensor_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_contact.weight = 10.0  # 相位匹配的支撑/摆动奖励，权重大以稳定步态
-    rewards.feet_contact.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_contact_without_cmd.weight = 10.0  # 零命令时鼓励四轮支撑
-    rewards.feet_contact_without_cmd.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_stumble.weight = 0.0  # 绊脚项关闭
     rewards.feet_stumble.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_slide.weight = -5.0  # 轮底滑移惩罚，按接触门控
     rewards.feet_slide.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_slide.params["asset_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_height.weight = -0.0  # 绝对足高项关闭
+    rewards.feet_height.weight = -0.0  # 关闭世界坐标绝对足高约束
     rewards.feet_height.params["target_height"] = 0.07
     rewards.feet_height.params["asset_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_height_body.weight = -0.0  # 相对机身足高项关闭
     rewards.feet_height_body.params["target_height"] = -0.29
     rewards.feet_height_body.params["asset_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_gait.weight = 25.0  # 原同步步态项关闭
+    rewards.feet_gait.weight = 0.0  # 越障时允许各轮独立抬落
     rewards.feet_gait.params["synced_feet_pair_names"] = (("FL_foot", "RR_foot"), ("FR_foot", "RL_foot"))
     rewards.feet_air_time_variance.weight = 0.0  # 腾空方差项关闭
     rewards.feet_air_time_variance.params["sensor_cfg"].body_names = [cfg.foot_link_name]
@@ -327,37 +308,8 @@ def tires_configure_task_reward_values(cfg):
     }
 
 
-def tires_configure_dog_w1_phase_swing_reward(cfg):
-    """摆动相抬轮目标：轮心位置扣除实测轮半径；地形任务用高度扫描器取地面高度。"""
-    phase_params = cfg.observations.policy.phase.params
-    cfg.rewards.phase_swing_clearance = RewTerm(
-        func=PhaseSwingClearance,
-        weight=-0.0,  # 横移和转向时跟踪抬轮高度
-        params={
-            "asset_cfg": SceneEntityCfg(
-                "robot", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
-            ),
-            "command_name": phase_params["command_name"],
-            "cycle_time": phase_params["cycle_time"],
-            "stop_cycle_time": phase_params["stop_cycle_time"],
-            "stop_duration": phase_params["stop_duration"],
-            "translation_threshold": phase_params["translation_threshold"],
-            "yaw_threshold": phase_params["yaw_threshold"],
-            "phase_offset": 0.5,  # FL/RR 与 FR/RL 相差半周期
-            "stance_ratio": 0.55,  # 支撑相占比
-            "contact_smoothing": 0.07,  # 接触判定平滑窗口
-            "foot_radius": 0.0765,  # 实测轮半径
-            "lateral_gait_threshold": 0.05,  # 纯前后指令靠轮滚动
-            "swing_height": 0.085,  # 摆动相目标离地高度
-            "turn_height_bonus": 0.015,  # 原地转向时额外抬轮
-            "terrain_sensor_cfg": SceneEntityCfg("height_scanner_base"),  # 地形任务用高度扫描器，平地不用
-        },
-    )
-
-
 def tires_configure_rewards(cfg):
-    """组装本任务奖励：相位目标 -> 权重 -> 接触/滑移，再追加任务专属项。"""
-    tires_configure_dog_w1_phase_swing_reward(cfg)
+    """组装本任务的接触、滑移和专用奖励。"""
     tires_configure_task_reward_values(cfg)
 
     cfg.rewards.lateral_velocity_error = RewTerm(
@@ -373,29 +325,21 @@ def tires_configure_rewards(cfg):
         "sensor_cfg": SceneEntityCfg(
             "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
         ),
-        "wheel_radius": cfg.rewards.phase_swing_clearance.params["foot_radius"],
+        "wheel_radius": 0.0765,
     }
 
-    swing_params = cfg.rewards.phase_swing_clearance.params
-    phase_params = dict(cfg.observations.policy.phase.params)
-    cfg.rewards.feet_contact.func = PhaseContactReward
-    cfg.rewards.feet_contact.params = {
-        **phase_params,
-        "sensor_cfg": SceneEntityCfg(
-            "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
-        ),
-        "lateral_gait_threshold": swing_params["lateral_gait_threshold"],
-        "reward_rolling_support": False,  # 纯前后由滚动奖励引导，轮胎边缘允许单轮离地
-        "centered": True,  # 每个轮子 +1/-1，避免四轮着地只得半分
-        "phase_offset": swing_params["phase_offset"],
-        "stance_ratio": swing_params["stance_ratio"],
-        "contact_smoothing": swing_params["contact_smoothing"],
-    }
+    cfg.rewards.feet_contact = RewTerm(
+        func=wheel_support,
+        weight=5.0,
+        params={
+            **STOP_COMMAND_PARAMS,
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=[cfg.foot_link_name]),
+            "support_wheels": 2,
+        },
+    )
     cfg.rewards.feet_contact_without_cmd.func = standing_contact
     cfg.rewards.feet_contact_without_cmd.params = {
-        "command_name": phase_params["command_name"],
-        "translation_threshold": phase_params["translation_threshold"],
-        "yaw_threshold": phase_params["yaw_threshold"],
+        **STOP_COMMAND_PARAMS,
         "sensor_cfg": SceneEntityCfg(
             "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
         ),
@@ -422,20 +366,18 @@ def tires_configure_rewards(cfg):
             "sensor_cfg": SceneEntityCfg(
                 "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
             ),
-            **phase_params,  # 与观测共用相位时钟及全部参数
-            "phase_offset": swing_params["phase_offset"],
-            "stance_ratio": swing_params["stance_ratio"],
+            "command_name": STOP_COMMAND_PARAMS["command_name"],
+            "translation_threshold": STOP_COMMAND_PARAMS["translation_threshold"],
             "ahead_only": True,
             "approach_distance": 0.13,  # 沿指令方向前探，与真实轮胎环相交
             "response_duration": 0.8,  # 每轮每个轮胎触发后最多引导 0.8 秒
-            "reward_budget": 0.4,  # 单轮积分上限；乘 weight / 4 后最多 2 分/轮/轮胎
+            "reward_budget": 0.4,  # 单轮积分上限；乘 weight / 4 后最多 10 分/轮/轮胎
             "speed_reference": 20.0,  # 轮面速度奖励的目标上限对应的轮速，单位 rad/s
             "wheel_radius": 0.0765,
             "speed_weight": 1.4,  # 遇障优先奖励有接触的滚动推进
             "lift_weight": 0.7,  # 仅给接近轮胎的轮子额外抬腿引导
-            "phase_lift": True,  # 越障轮自行选择抬腿时机
             "command_speed_target": True,  # 轮速目标随指令速度调整
-            "lift_clearance": 0.03,  # 摆动相轮底目标 = 实际轮胎顶面 + 3 cm
+            "lift_clearance": 0.03,  # 越障轮底目标 = 实际轮胎顶面 + 3 cm
             "lift_std": 0.05,  # 高度目标容差，过度抬高也降低得分
             "progress_threshold": 0.02,  # 机身实际速度、逐步位移均须超过该值 m/s
             "progress_reference": 0.2,  # 推进门控归一化速度 m/s
@@ -444,11 +386,10 @@ def tires_configure_rewards(cfg):
         },
     )
     obstacle = cfg.rewards.tire_obstacle_climb.params
-    command_params = {k: phase_params[k] for k in ("command_name", "translation_threshold", "yaw_threshold")}
     cfg.rewards.tire_rolling_progress = RewTerm(
         func=tire_rolling_progress, weight=20.0,  # 有前后指令时，轮子接地、顺向滚动且机身推进才得分
         params={
-            **command_params,
+            **STOP_COMMAND_PARAMS,
             **{k: obstacle[k] for k in ("asset_cfg", "joint_cfg", "sensor_cfg", "wheel_radius", "slip_std")},
         },
     )
@@ -456,7 +397,7 @@ def tires_configure_rewards(cfg):
     cfg.rewards.standing_posture = RewTerm(
         func=tire_standing_posture, weight=-18.0,
         params={
-            **command_params, "asset_cfg": legs, "sensor_cfg": obstacle["sensor_cfg"],
+            **STOP_COMMAND_PARAMS, "asset_cfg": legs, "sensor_cfg": obstacle["sensor_cfg"],
             "wheel_cfg": obstacle["asset_cfg"], "support_tolerance": 0.06,  # 轮子接地高度差大时允许调整腿长
             "slow_max_speed": DogW1TiresVelocityCommand.slow_forward_range[1],  # 慢速直行也稳住腿
             "flat_half_extent": 0.65,  # 仅在中央平地起步区稳腿，接近轮胎前放开
@@ -465,18 +406,12 @@ def tires_configure_rewards(cfg):
     )
     cfg.rewards.standing_joint_motion = RewTerm(
         func=standing_joint_velocity, weight=-2.0,
-        params={"command_name": phase_params["command_name"], "asset_cfg": legs},
+        params={"command_name": STOP_COMMAND_PARAMS["command_name"], "asset_cfg": legs},
     )
     cfg.rewards.standing_base_velocity = RewTerm(
         func=standing_base_velocity, weight=-8.0,
-        params={"command_name": phase_params["command_name"], "asset_cfg": SceneEntityCfg("robot")},
+        params={"command_name": STOP_COMMAND_PARAMS["command_name"], "asset_cfg": SceneEntityCfg("robot")},
     )
-
-    # 横移、转向的普通抬腿目标也受轮胎顶面高度限制。
-    cfg.rewards.phase_swing_clearance.params["max_ground_clearance"] = (
-        TIRE_HEIGHT + cfg.rewards.tire_obstacle_climb.params["lift_clearance"]
-    )
-
 
 
 @configclass
@@ -513,7 +448,6 @@ class ATDogDogW1RewardsCfg(RewardsCfg):
 class ATDogDogW1TiresEnvCfg(LocomotionVelocityRoughEnvCfg):
     # HIM teacher uses clean privileged observations and metadata-derived slices.
     him_clean_critic = True
-    phase_speed_hysteresis: tuple[float, float] = (0.5, 0.6)  # 低于前者冻结，高于后者恢复（m/s）
     actions: ATDogDogW1ActionsCfg = ATDogDogW1ActionsCfg()
     rewards: ATDogDogW1RewardsCfg = ATDogDogW1RewardsCfg()
 
@@ -548,7 +482,7 @@ class ATDogDogW1TiresEnvCfg(LocomotionVelocityRoughEnvCfg):
 
         self.commands.base_velocity.class_type = DogW1TiresVelocityCommand
         for key in ("command_name", "translation_threshold", "yaw_threshold"):
-            setattr(self.actions.joint_vel, key, self.observations.policy.phase.params[key])
+            setattr(self.actions.joint_vel, key, STOP_COMMAND_PARAMS[key])
 
         # ------------------------------Actions------------------------------
         self.actions.joint_pos.scale = dog_w1_joint_pos_scale()

@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 import numpy as np
-from test_dog_w1_gait import load_namespace, make_env, torch, Manager, PARAMS
+from test_dog_w1_gait import load_namespace, make_env, torch
 
 TASK = Path(__file__).resolve().parents[1] / "source/robot_lab/robot_lab/tasks/manager_based/locomotion/velocity/config/wheeled/dog_w1"
 
@@ -43,7 +43,7 @@ class WallResponseTest(unittest.TestCase):
             clearance_margin=.03, contact_threshold=5., response_timeout=6., max_base_contact_time=.5,
             base_margin=.35, foot_margin=.08, lane_half_width=.55, near_margin=.2, target_speed=.4,
             hip_outward_signs=[1.,-1.,-1.,1.], hip_target=.15, hip_sigma=.12, lift_sigma=.06,
-            wheel_speed_sigma=.2, collision_force_cap=50., **PARAMS, phase_offset=.5, stance_ratio=.55)
+            wheel_speed_sigma=.2, collision_force_cap=50.)
         self.state = self.ns["WallContactState"](SimpleNamespace(params=self.params), self.env)
 
     def step(self):

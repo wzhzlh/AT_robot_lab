@@ -24,7 +24,7 @@ try:
         height = cfg.wall_height
         assert cfg.scene.wall.spawn.size == (cfg.wall_thickness, cfg.wall_length, height)
         assert cfg.scene.wall.init_state.pos == (cfg.wall_x, 0., height / 2)
-        assert cfg.rewards.phase_swing_clearance is None
+        assert not hasattr(cfg.rewards, "phase_swing_clearance")
         assert cfg.events.randomize_apply_external_force_torque is None
         assert cfg.terminations.illegal_contact is None
         assert cfg.rewards.wall_response_lift.weight == 3.0
@@ -35,11 +35,11 @@ try:
         cfg.observations.policy.history_length = 6
         cfg.observations.policy.flatten_history_dim = True
         align_him_critic_observations(cfg, agent)
-        env = HIMVecEnvWrapper(gym.make(task, cfg=cfg), clip_actions=100., num_one_step_obs=59,
+        env = HIMVecEnvWrapper(gym.make(task, cfg=cfg), clip_actions=100., num_one_step_obs=agent.policy.num_one_step_obs,
                               history_order=agent.policy.history_order,
                               estimator_target_term_names=agent.policy.estimator_target_term_names)
         try:
-            assert (env.num_obs, env.num_privileged_obs, env.num_actions) == (354, 62, 16)
+            assert (env.num_obs, env.num_privileged_obs, env.num_actions) == (342, 60, 16)
             for _ in range(20):
                 _, rewards, _, _ = env.step(torch.zeros(4, 16, device=env.device))
                 assert torch.isfinite(rewards).all()

@@ -4,7 +4,7 @@ import torch
 from isaaclab.envs.mdp.actions import JointVelocityAction, JointVelocityActionCfg
 from isaaclab.utils import configclass
 
-from .phase_observations import moving_command
+from .commands import moving_command
 
 
 def parking_brake_step(position, velocity, moving, was_locked, hold_position,

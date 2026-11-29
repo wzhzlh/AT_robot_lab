@@ -8,12 +8,12 @@ from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, R
 @configclass
 class RslRlHimActorCriticCfg(RslRlPpoActorCriticCfg):
     class_name = "HIMActorCritic"
-    num_one_step_obs = 59
+    num_one_step_obs = 57
     history_length = 6
     history_order = "oldest_to_latest"
     actor_current_frame = "last"
     # Same teacher features as dog2, with 16 joints/actions: 57 values.
-    # Phase and velocity commands condition the actor but are excluded from the target.
+    # Velocity commands condition the actor and are omitted from the teacher target.
     estimator_target_term_names = [
         "base_ang_vel", "projected_gravity", "joint_pos", "joint_vel", "actions", "base_lin_vel",
     ]

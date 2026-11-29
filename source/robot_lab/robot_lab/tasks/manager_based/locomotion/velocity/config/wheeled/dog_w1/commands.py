@@ -6,6 +6,18 @@ from isaaclab.envs.mdp.commands import UniformVelocityCommand
 from robot_lab.tasks.manager_based.locomotion.velocity.mdp.commands import UniformThresholdVelocityCommand
 
 
+STOP_COMMAND_PARAMS = {
+    "command_name": "base_velocity",
+    "translation_threshold": 0.05,
+    "yaw_threshold": 0.05,
+}
+
+
+def moving_command(command, translation_threshold=0.05, yaw_threshold=0.05):
+    return ((torch.linalg.vector_norm(command[:, :2], dim=-1) >= translation_threshold)
+            | (command[:, 2].abs() >= yaw_threshold))
+
+
 class DogW1VelocityCommand(UniformThresholdVelocityCommand):
     def _update_command(self):
         # Preserve heading and pure-yaw commands. The upstream is_standing_env

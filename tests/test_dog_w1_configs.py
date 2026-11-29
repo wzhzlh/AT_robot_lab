@@ -89,17 +89,17 @@ class DogW1ConfigTest(unittest.TestCase):
                         if "Wall" not in node.name:
                             self.assertFalse(ast.unparse(base).startswith("ATDog"), (path, node.name))
 
-    def test_phase_first_actor_and_critic_teacher_slices(self):
-        widths = {"phase": 2, "base_lin_vel": 3, "base_ang_vel": 3, "projected_gravity": 3,
+    def test_actor_and_critic_layout_and_teacher_slices(self):
+        widths = {"base_lin_vel": 3, "base_ang_vel": 3, "projected_gravity": 3,
                   "velocity_commands": 3, "joint_pos": 16, "joint_vel": 16, "actions": 16}
-        expected_actor = ["phase", "base_ang_vel", "projected_gravity", "velocity_commands",
+        expected_actor = ["base_ang_vel", "projected_gravity", "velocity_commands",
                           "joint_pos", "joint_vel", "actions"]
-        expected_critic = ["base_lin_vel", *expected_actor[1:], "phase"]
+        expected_critic = ["base_lin_vel", *expected_actor]
         him_tree = ast.parse((TASK / "agents/rsl_rl_him_cfg.py").read_text())
         policy_cfg = next(n for n in him_tree.body if isinstance(n, ast.ClassDef)
                           and n.name == "RslRlHimActorCriticCfg")
         policy_values = {n.targets[0].id: ast.literal_eval(n.value) for n in policy_cfg.body if isinstance(n, ast.Assign)}
-        self.assertEqual(policy_values["num_one_step_obs"], 59)
+        self.assertEqual(policy_values["num_one_step_obs"], 57)
         self.assertEqual(policy_values["history_length"], 6)
         self.assertEqual(policy_values["history_order"], "oldest_to_latest")
         self.assertEqual(policy_values["actor_current_frame"], "last")
@@ -110,13 +110,13 @@ class DogW1ConfigTest(unittest.TestCase):
                     and n.name in ("_infer_teacher_target_slices", "_term_slice")]
         namespace = {}
         exec(compile(ast.Module(body=[cls], type_ignores=[]), "him_vec_env_wrapper.py", "exec"), namespace)
-        for terrain in ("flat", "rough", "slope", "sand", "stairs"):
+        for terrain in ("flat", "rough", "slope", "sand", "stairs", "tires"):
             tree = ast.parse((TASK / f"{terrain}_env_cfg.py").read_text())
             layouts = []
-            for suffix, expected, total in (("PolicyCfg", expected_actor, 59), ("CriticCfg", expected_critic, 62)):
+            for suffix, expected, total in (("PolicyCfg", expected_actor, 57), ("CriticCfg", expected_critic, 60)):
                 group = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name.endswith(suffix))
                 names = [n.targets[0].id for n in group.body if isinstance(n, ast.Assign)
-                         and n.targets[0].id in widths]
+                         and n.targets[0].id not in {"enable_corruption", "concatenate_terms"}]
                 self.assertEqual(names, expected)
                 cursor, layout = 0, {}
                 for name in names:
@@ -128,7 +128,7 @@ class DogW1ConfigTest(unittest.TestCase):
             live.critic_term_slices = layouts[1]
             live.teacher_target_terms = policy_values["estimator_target_term_names"]
             live.explicit_teacher_target_terms = True
-            live.num_one_step_obs = 59
+            live.num_one_step_obs = 57
             slices = live._infer_teacher_target_slices()
             self.assertEqual(slices, ((3, 6), (6, 9), (12, 28), (28, 44), (44, 60), (0, 3)))
             self.assertEqual(sum(stop - start for start, stop in slices), 57)

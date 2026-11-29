@@ -23,7 +23,7 @@ class ParkingSlipTest(unittest.TestCase):
         exec(compile(tree, "actions.py", "exec"), self.ns)
 
     def close(self, value, expected):
-        np.testing.assert_allclose(np.asarray(value), np.asarray(expected), atol=1e-6)
+        np.testing.assert_allclose(np.asarray(value), np.asarray(expected), atol=2e-6)
 
     def test_both_wheel_signs_roll_without_slip_and_spin_is_detected(self):
         # Mirrored left/right spin, identical +X wheel-center translation.

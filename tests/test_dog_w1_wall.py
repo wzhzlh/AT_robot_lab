@@ -73,7 +73,7 @@ class WallTest(unittest.TestCase):
             np.testing.assert_allclose(np.asarray(self.reward(self.env,**self.params)),[0.,0.])
 
     def test_wall_recipe_is_complete_and_parameters_are_local(self):
-        from test_dog_w1_gait import load_namespace, PARAMS
+        from test_dog_w1_gait import load_namespace
         from test_dog_w1_wall_response import response_namespace
         tree = ast.parse((TASK / "wall_env_cfg.py").read_text())
         functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
@@ -84,21 +84,20 @@ class WallTest(unittest.TestCase):
         }) for name in names})
         cfg = SimpleNamespace(rewards=rewards, leg_joint_names=["legs"], wheel_joint_names=["wheels"],
                               base_link_name="base", foot_link_name=".*_foot",
-                              wall_x=1., wall_height=.3, wall_thickness=.08, wall_length=1.8,
-                              observations=SimpleNamespace(policy=SimpleNamespace(phase=SimpleNamespace(params=PARAMS))))
+                              wall_x=1., wall_height=.3, wall_thickness=.08, wall_length=1.8)
         ns = {**load_namespace(), **self.ns, **response_namespace(), "RewTerm": SimpleNamespace,
               "SceneEntityCfg": lambda name, **kw: SimpleNamespace(name=name, **kw)}
         exec(compile(ast.Module(body=functions, type_ignores=[]), "wall_env_cfg.py", "exec"), ns)
         ns["wall_configure_rewards"](cfg)
         self.assertEqual(rewards.base_height_l2.weight, 0.)
         self.assertEqual(rewards.feet_slide.weight, 0.)
-        self.assertEqual(rewards.phase_swing_clearance.weight, 0.)
+        self.assertFalse(hasattr(rewards, "phase_swing_clearance"))
         self.assertEqual(rewards.track_lin_vel_xy_exp.weight, 20.)
-        self.assertEqual(rewards.feet_contact.weight, 3.)
+        self.assertEqual(rewards.feet_contact.params["support_wheels"], 2)
         self.assertEqual(rewards.wall_task.params["success_bonus"], 10.)
         self.assertEqual(rewards.wall_task.params["stable_duration"], .3)
         # All computation signatures must accept exactly the locally configured parameters.
-        for name in ("wall_task", "wall_foot_clearance", "wall_base_clearance"):
+        for name in ("wall_task", "wall_foot_clearance", "wall_base_clearance", "wall_response_hip", "feet_contact"):
             import inspect
             term = getattr(rewards, name)
             inspect.signature(term.func.__call__ if isinstance(term.func, type) else term.func).bind(

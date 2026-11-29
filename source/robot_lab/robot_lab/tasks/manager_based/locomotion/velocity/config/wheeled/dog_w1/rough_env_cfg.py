@@ -4,7 +4,7 @@
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.managers import SceneEntityCfg
-from isaaclab.managers import ObservationGroupCfg as ObsGroup, ObservationTermCfg as ObsTerm
+from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.utils import configclass
 import isaaclab.terrains as terrain_gen
 
@@ -20,29 +20,16 @@ from robot_lab.tasks.manager_based.locomotion.velocity.velocity_env_cfg import (
 # Pre-defined configs
 ##
 from robot_lab.assets.atdog import AT_DOG_W1_CFG  # isort: skip
-from .phase_observations import DogW1Phase
 from .observations import dog_w1_joint_pos_scale, dog_w1_joint_vel_scale, joint_pos_rel_without_wheel
-from .rewards import PhaseContactReward, PhaseSwingClearance, standing_contact, lateral_velocity_error, wheel_ground_slip, stationary_wheel_velocity
+from .rewards import wheel_support, standing_contact, lateral_velocity_error, wheel_ground_slip, stationary_wheel_velocity
 from .actions import DogW1WheelVelocityActionCfg
-from .commands import DogW1VelocityCommand
-
-
-def rough_phase_term():
-    return ObsTerm(
-        func=DogW1Phase,
-        params={
-            "command_name": "base_velocity", "cycle_time": 0.5, "stop_cycle_time": 0.5,
-            "stop_duration": 0.5, "translation_threshold": 0.05, "yaw_threshold": 0.05,
-        },
-        clip=(-1.0, 1.0), scale=1.0,
-    )
+from .commands import STOP_COMMAND_PARAMS, DogW1VelocityCommand
 
 
 @configclass
 class ATDogDogW1RoughPolicyCfg(ObsGroup):
-    # 59 values: phase(2), angular velocity(3), gravity(3), commands(3),
+    # 57 values: angular velocity(3), gravity(3), commands(3),
     # joint positions(16, wheel angles masked), joint velocities(16), actions(16).
-    phase = rough_phase_term()
     base_ang_vel = ObservationsCfg.PolicyCfg().base_ang_vel
     projected_gravity = ObservationsCfg.PolicyCfg().projected_gravity
     velocity_commands = ObservationsCfg.PolicyCfg().velocity_commands
@@ -55,8 +42,7 @@ class ATDogDogW1RoughPolicyCfg(ObsGroup):
 
 @configclass
 class ATDogDogW1RoughCriticCfg(ObsGroup):
-    # Same ordering as dog2: privileged velocity first, phase after actions.
-    # Retain ATDog's proprioceptive critic, now 62 values including phase.
+    # 60 values: privileged base velocity(3), then the policy terms.
     base_lin_vel = ObservationsCfg.CriticCfg().base_lin_vel
     base_ang_vel = ObservationsCfg.CriticCfg().base_ang_vel
     projected_gravity = ObservationsCfg.CriticCfg().projected_gravity
@@ -64,7 +50,6 @@ class ATDogDogW1RoughCriticCfg(ObsGroup):
     joint_pos = ObservationsCfg.CriticCfg().joint_pos
     joint_vel = ObservationsCfg.CriticCfg().joint_vel
     actions = ObservationsCfg.CriticCfg().actions
-    phase = rough_phase_term()
     enable_corruption = False
     concatenate_terms = True
 
@@ -133,8 +118,7 @@ def rough_configure_task_reward_values(cfg):
     rewards.wheel_vel_zero_cmd_l2.func = stationary_wheel_velocity
     rewards.wheel_vel_zero_cmd_l2.params = {
         "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.wheel_joint_names, preserve_order=True),
-        **{key: cfg.observations.policy.phase.params[key]
-           for key in ("command_name", "translation_threshold", "yaw_threshold")},
+        **STOP_COMMAND_PARAMS,
     }
     rewards.wheel_vel_variance.weight = 0.0  # 不强制四轮同速，转向需要差速
     rewards.wheel_vel_variance.params["asset_cfg"].joint_names = cfg.wheel_joint_names
@@ -155,62 +139,31 @@ def rough_configure_task_reward_values(cfg):
     rewards.track_lin_vel_xy_exp.weight = 80.0  # xy 线速度跟踪主奖励
     rewards.track_ang_vel_z_exp.weight = 75.0  # 偏航角速度跟踪奖励
 
-    # --- 步态：旧的腾空/足高项关闭，统一由相位目标驱动 ---
-    rewards.feet_air_time.weight = 0.0  # 由相位接触目标取代
+    # --- 轮端接触和落地奖励 ---
+    rewards.feet_air_time.weight = 60.0  # 按实际落地前的腾空时间给分
     rewards.feet_air_time.params["threshold"] = 0.35
     rewards.feet_air_time.params["sensor_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_contact.weight = 15.0  # 相位匹配的支撑/摆动奖励，权重大以稳定步态
-    rewards.feet_contact.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_contact_without_cmd.weight = 4.0  # 零命令时鼓励四轮支撑
-    rewards.feet_contact_without_cmd.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_stumble.weight = 0.0  # 绊脚项关闭
     rewards.feet_stumble.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_slide.weight = -5.0  # 轮底滑移惩罚，按接触门控
     rewards.feet_slide.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_slide.params["asset_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_height.weight = -0.0  # 绝对足高项关闭
+    rewards.feet_height.weight = -0.0  # 关闭世界坐标绝对足高约束
     rewards.feet_height.params["target_height"] = 0.07
     rewards.feet_height.params["asset_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_height_body.weight = -0.0  # 相对机身足高项关闭
-    rewards.feet_height_body.params["target_height"] = -0.29
+    rewards.feet_height_body.weight = -30.0  # 约束轮心相对机身的高度
+    rewards.feet_height_body.params["target_height"] = -0.20
     rewards.feet_height_body.params["asset_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_gait.weight = 0.0  # 原同步步态项关闭
+    rewards.feet_gait.weight = 2.0  # 按实测接触时间协调对角腿
     rewards.feet_gait.params["synced_feet_pair_names"] = (("FL_foot", "RR_foot"), ("FR_foot", "RL_foot"))
-    rewards.feet_air_time_variance.weight = 0.0  # 腾空方差项关闭
+    rewards.feet_air_time_variance.weight = -30.0  # 腾空时间差异惩罚
     rewards.feet_air_time_variance.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.upward.weight = 10.0  # 保持机身朝上
 
 
-def rough_configure_dog_w1_phase_swing_reward(cfg):
-    """摆动相抬轮目标：轮心位置扣除实测轮半径；地形任务用高度扫描器取地面高度。"""
-    phase_params = cfg.observations.policy.phase.params
-    cfg.rewards.phase_swing_clearance = RewTerm(
-        func=PhaseSwingClearance,
-        weight=-2000.0,  # 摆动相高度误差惩罚，权重大保证抬轮干净
-        params={
-            "asset_cfg": SceneEntityCfg(
-                "robot", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
-            ),
-            "command_name": phase_params["command_name"],
-            "cycle_time": phase_params["cycle_time"],
-            "stop_cycle_time": phase_params["stop_cycle_time"],
-            "stop_duration": phase_params["stop_duration"],
-            "translation_threshold": phase_params["translation_threshold"],
-            "yaw_threshold": phase_params["yaw_threshold"],
-            "phase_offset": 0.5,  # FL/RR 与 FR/RL 相差半周期
-            "stance_ratio": 0.55,  # 支撑相占比
-            "contact_smoothing": 0.07,  # 接触判定平滑窗口
-            "foot_radius": 0.0765,  # 实测轮半径
-            "swing_height": 0.10,  # 摆动相目标离地高度
-            "turn_height_bonus": 0.03,  # 原地转向时额外抬轮
-            "terrain_sensor_cfg": SceneEntityCfg("height_scanner_base"),  # 地形任务用高度扫描器，平地不用
-        },
-    )
-
-
 def rough_configure_rewards(cfg):
-    """组装本任务奖励：相位目标 -> 权重 -> 接触/滑移，再追加任务专属项。"""
-    rough_configure_dog_w1_phase_swing_reward(cfg)
+    """组装本任务的接触、滑移和专用奖励。"""
     rough_configure_task_reward_values(cfg)
 
     cfg.rewards.lateral_velocity_error = RewTerm(
@@ -226,27 +179,21 @@ def rough_configure_rewards(cfg):
         "sensor_cfg": SceneEntityCfg(
             "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
         ),
-        "wheel_radius": cfg.rewards.phase_swing_clearance.params["foot_radius"],
+        "wheel_radius": 0.0765,
     }
 
-    swing_params = cfg.rewards.phase_swing_clearance.params
-    phase_params = dict(cfg.observations.policy.phase.params)
-    cfg.rewards.feet_contact.func = PhaseContactReward
-    cfg.rewards.feet_contact.params = {
-        **phase_params,
-        "sensor_cfg": SceneEntityCfg(
-            "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
-        ),
-        "centered": True,  # 每个轮子 +1/-1，避免四轮着地只得半分
-        "phase_offset": swing_params["phase_offset"],
-        "stance_ratio": swing_params["stance_ratio"],
-        "contact_smoothing": swing_params["contact_smoothing"],
-    }
+    cfg.rewards.feet_contact = RewTerm(
+        func=wheel_support,
+        weight=5.0,
+        params={
+            **STOP_COMMAND_PARAMS,
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=[cfg.foot_link_name]),
+            "support_wheels": 2,
+        },
+    )
     cfg.rewards.feet_contact_without_cmd.func = standing_contact
     cfg.rewards.feet_contact_without_cmd.params = {
-        "command_name": phase_params["command_name"],
-        "translation_threshold": phase_params["translation_threshold"],
-        "yaw_threshold": phase_params["yaw_threshold"],
+        **STOP_COMMAND_PARAMS,
         "sensor_cfg": SceneEntityCfg(
             "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
         ),
@@ -330,7 +277,7 @@ class ATDogDogW1RoughEnvCfg(LocomotionVelocityRoughEnvCfg):
 
         self.commands.base_velocity.class_type = DogW1VelocityCommand
         for key in ("command_name", "translation_threshold", "yaw_threshold"):
-            setattr(self.actions.joint_vel, key, self.observations.policy.phase.params[key])
+            setattr(self.actions.joint_vel, key, STOP_COMMAND_PARAMS[key])
 
         # ------------------------------Actions------------------------------
         # 髋关节幅度更小(0.125)，其余腿关节 0.25，轮关节速度缩放 5.0

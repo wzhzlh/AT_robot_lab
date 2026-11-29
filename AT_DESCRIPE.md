@@ -391,7 +391,7 @@ HIM 策略的关键结构（`him_actor_critic.py` / `him_estimator.py`）：
 
 DogW1 是在 Dog2 基础上增加四个驱动轮的轮足机器人。资产定义为 `source/robot_lab/robot_lab/assets/atdog.py` 中的 `AT_DOG_W1_CFG`；URDF 为 `source/robot_lab/data/Robots/atdog/dog_w1/urdf/dog_w1.urdf`。机身名称为 `base`。腿部初始角度与 Dog2 一致：hip=0、左 thigh=0.8、右 thigh=−0.8、calf=0；四轮初始角度及全部关节初始速度均为 0，参考 ATDog 轮子配置。初始机身高度为 0.35 m。
 
-独立任务目录为 `source/robot_lab/robot_lab/tasks/manager_based/locomotion/velocity/config/wheeled/dog_w1/`。五个环境分别直接基于通用 `LocomotionVelocityRoughEnvCfg`，不继承 ATDog、Dog2 或其他 DogW1 地形任务；各自文件完整定义动作、观测、奖励、地形和课程设置。`agents/` 内的 PPO、HIM、CUSRL 配置也分别定义每个任务，不继承其他机器人的训练配置。相位实现位于本目录的 `phase_observations.py`，相位步态目标位于 `rewards.py`，轮角度屏蔽位于 `observations.py`。
+DogW1 的七个训练任务位于 `source/robot_lab/robot_lab/tasks/manager_based/locomotion/velocity/config/wheeled/dog_w1/`。每个任务在自己的环境文件中设置奖励。Wall 复用 Flat 的动作和观测接口，并配置自己的墙体和奖励。
 
 ### 1. 注册任务与训练入口
 
@@ -402,6 +402,8 @@ DogW1 是在 Dog2 基础上增加四个驱动轮的轮足机器人。资产定�
 | 坡地 | `RobotLab-Isaac-Velocity-Slope-ATDog-DogW1-v0` | `slope_env_cfg.py` | `atdog_dog_w1_slope_him` | 20000 / 20000 / 20000 |
 | 沙地入口 | `RobotLab-Isaac-Velocity-Sand-ATDog-DogW1-v0` | `sand_env_cfg.py` | `atdog_dog_w1_sand_him` | 20000 / 20000 / 20000 |
 | 楼梯 | `RobotLab-Isaac-Velocity-Stairs-ATDog-DogW1-v0` | `stairs_env_cfg.py` | `atdog_dog_w1_stairs_him` | 20000 / 20000 / 20000 |
+| 轮胎 | `RobotLab-Isaac-Velocity-Tires-ATDog-DogW1-v0` | `tires_env_cfg.py` | `atdog_dog_w1_tires_him` | 20000 / 20000 / 20000 |
+| 翻墙 | `RobotLab-Isaac-Velocity-Wall-ATDog-DogW1-v0` | `wall_env_cfg.py` | `atdog_dog_w1_wall_him` | 10000 / 10000 / 10000 |
 
 `Sand` 沿用原 ATDog 的任务名称，当前实际地形为重复长条箱体障碍，不是可变形沙土：16 个箱体，高 0.30 m，平面尺寸 0.03×1.6 m，起终难度参数一致。`Slope` 坡度范围为 0～0.3（坡度比）；`Stairs` 为正向/倒向金字塔楼梯，台阶高 0.09～0.11 m、宽 0.30 m。`Flat` 关闭地形课程；其余保留地形等级课程，各任务关闭指令等级课程。任务定义和参数应直接在对应地形文件修改。
 
@@ -428,7 +430,7 @@ HIM 平地训练：
   --num_envs=4096 --headless
 ```
 
-训练其他地形时，将任务 ID 中的 `Flat` 替换成 `Rough`、`Slope`、`Sand` 或 `Stairs`。可使用 `--max_iterations=1000` 覆盖默认迭代数。HIM checkpoint 保存在 `logs/rsl_rl/atdog_dog_w1_<地形>_him/<运行目录>/model_<迭代>.pt`。
+训练其他地形时，将任务 ID 中的 `Flat` 替换成 `Rough`、`Slope`、`Sand`、`Stairs`、`Tires` 或 `Wall`。可使用 `--max_iterations=1000` 覆盖默认迭代数。HIM checkpoint 保存在 `logs/rsl_rl/atdog_dog_w1_<地形>_him/<运行目录>/model_<迭代>.pt`。
 
 从同一任务的 checkpoint 恢复训练，下面的运行目录和文件名须替换为实际值：
 
@@ -436,7 +438,7 @@ HIM 平地训练：
 /workspace/isaaclab/isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
   --task=RobotLab-Isaac-Velocity-Flat-ATDog-DogW1-v0 \
   --agent=rsl_rl_him_cfg_entry_point \
-  --resume --load_run=2026-11-24_12-00-00 --checkpoint=model_4900.pt \
+  --resume --load_run=新布局运行目录 --checkpoint=model_4900.pt \
   --num_envs=4096 --headless
 ```
 
@@ -446,11 +448,11 @@ HIM 平地训练：
 /workspace/isaaclab/isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
   --task=RobotLab-Isaac-Velocity-Stairs-ATDog-DogW1-v0 \
   --agent=rsl_rl_him_cfg_entry_point \
-  --him_init_checkpoint=logs/rsl_rl/atdog_dog_w1_flat_him/2026-11-24_12-00-00/model_4900.pt \
+  --him_init_checkpoint=logs/rsl_rl/atdog_dog_w1_flat_him/新布局运行目录/model_4900.pt \
   --num_envs=4096 --headless
 ```
 
-各任务当前使用相同的动作/观测布局；修改相位语义、关节顺序或输入缩放后，需要重新核对 checkpoint 的观测契约。Dog2 的 12 动作、47 维单帧模型不能直接作为 DogW1 的 16 动作、59 维单帧模型加载。
+恢复训练和跨课程初始化均须使用新版 57 维单帧的 DogW1 checkpoint。旧版含相位的 59 维 checkpoint 与新版输入形状不兼容。
 
 标准 PPO 与 CUSRL 平地训练：
 
@@ -486,88 +488,51 @@ HIM 平地训练：
 | `[0:12]` | FR hip/thigh/calf、FL hip/thigh/calf、RR hip/thigh/calf、RL hip/thigh/calf | 相对初始姿态的位置目标；hip 缩放 0.125，其余 0.25；Dog2 的 12 个独立延迟 PD 电机，stiffness=25、damping=0.5、friction=0.5、delay=1～2 个物理步 |
 | `[12:16]` | FR、FL、RR、RL 的 `foot_joint` | 轮速目标缩放 5.0；参考 ATDog 的隐式速度驱动，stiffness=0、damping=0.8、friction=0、effort_limit_sim=23.5、velocity_limit_sim=30 |
 
-Actor 在 ATDog 57 维观测基础上增加两个相位分量，并按 Dog2 的 phase-first 顺序排列，单帧 59 维：
+七个任务的 Actor 采用 ATDog 的 57 维单帧布局。
 
 | 切片 | 观测项 | 维度 | 缩放 / 说明 |
 | --- | --- | --- | --- |
-| `[0:2]` | `phase` | 2 | `[sin(2πφ), cos(2πφ)]`，缩放 1 |
-| `[2:5]` | `base_ang_vel` | 3 | 机身角速度，缩放 0.25 |
-| `[5:8]` | `projected_gravity` | 3 | 重力投影，缩放 1 |
-| `[8:11]` | `velocity_commands` | 3 | vx、vy、yaw 速度命令，缩放 1；沿用 ATDog 命令观测 |
-| `[11:27]` | `joint_pos` | 16 | 按动作顺序排列的相对初始角度；四个轮角度在加噪前置零，保留这四个观测位置 |
-| `[27:43]` | `joint_vel` | 16 | 按动作顺序排列的相对初始速度，缩放 0.05 |
-| `[43:59]` | `actions` | 16 | 上次动作，缩放 1 |
+| `[0:3]` | `base_ang_vel` | 3 | 机身角速度，缩放 0.25 |
+| `[3:6]` | `projected_gravity` | 3 | 重力投影，缩放 1 |
+| `[6:9]` | `velocity_commands` | 3 | vx、vy、yaw 速度命令，缩放 1 |
+| `[9:25]` | `joint_pos` | 16 | 相对初始角度，按动作顺序排列。四个轮角度在加噪前置零 |
+| `[25:41]` | `joint_vel` | 16 | 相对初始速度，按动作顺序排列，缩放 0.05 |
+| `[41:57]` | `actions` | 16 | 上次动作，缩放 1 |
 
-HIM 使用 6 帧，总输入 354 维，从旧到新排列，当前帧为 `[295:354]`。标准 PPO / CUSRL 使用 59 维单帧。Actor 不输入真实线速度或地形扫描。训练 policy 保留观测噪声，play / 导出关闭观测噪声。
+HIM 使用六帧，从旧到新排列，共 342 维，当前帧为 `[285:342]`。标准 PPO / CUSRL 使用 57 维单帧。Critic 在上述布局最前面添加三维真实机身线速度，总计 60 维。训练时 Actor 使用观测噪声，Critic、play 和导出使用干净观测。
 
-Critic 延续 Dog2 的字段排布：真实线速度在最前，phase 在 actions 后，共 62 维，不展开历史：
+### 轮足训练奖励
 
-| 切片 | 观测项 | 维度 | 缩放 |
-| --- | --- | --- | --- |
-| `[0:3]` | `base_lin_vel` | 3 | 2.0；同时作为 HIM 速度监督目标 |
-| `[3:6]` | `base_ang_vel` | 3 | 0.25 |
-| `[6:9]` | `projected_gravity` | 3 | 1 |
-| `[9:12]` | `velocity_commands` | 3 | 1 |
-| `[12:28]` | `joint_pos` | 16 | 1，轮角度屏蔽 |
-| `[28:44]` | `joint_vel` | 16 | 0.05 |
-| `[44:60]` | `actions` | 16 | 1 |
-| `[60:62]` | `phase` | 2 | 1 |
-
-五个任务均使用这套 59 / 62 维观测，不向 critic 添加地形扫描或额外接触力。HIM 入口调用 `align_him_critic_observations()`，复制 policy 同名项的函数、关节选择及缩放；DogW1 设置 `him_clean_critic=True`，随后清除 critic 噪声。轮关节的绝对 articulation ID 会先转换为观测列索引，再将轮角度置零，避免显式关节重排后屏蔽错列。
-
-相位使用 Dog2 的命令门控 sin/cos 约定，在 DogW1 本地独立实现。当前周期 0.5 s；当平移命令模长或 yaw 命令绝对值达到 0.05 时，每个控制步推进一次 `φ=(φ+0.02/0.5)%1`。同一步重复读取不会重复推进；静止命令时将 φ 清零，输出 `[0,1]`；每个环境 reset 时也清零。虽然配置保留 `stop_cycle_time` / `stop_duration` 参数，当前实现没有额外停止过渡，它们不改变相位输出。
-
-### 相位与接触奖励修正（2026-11-24）
-
-DogW1 五类任务均改用本目录 `rewards.py` 的相位步态目标，奖励参数在各自的 `*_configure_rewards()` 中独立设置。Actor、critic、接触奖励和摆动高度奖励共享环境内同一个 `DogW1Phase` 状态，每个控制步只推进一次；局部 reset 清零相同环境的时钟。奖励的周期和命令门限直接复制自该任务的 policy phase 配置，配置不一致时会报错，避免奖励与输入悄然错相。
-
-- 原 `mdp.feet_contact()` 统计本步新触地数量，并在数量“不等于预期”时返回 1；正权重会奖励不符合预期。DogW1 的 `feet_contact` 已替换为 `PhaseContactReward`：根据持续接触时间判断当前支撑状态，按 FL、FR、RL、RR 排列，计算每轮接触状态与该轮相位目标的一致率。取值范围 0～1，保持正权重。不能仅靠支撑数量相同获得满分，支撑轮必须匹配相位指定的对角组。
-- `feet_contact_without_cmd` 改为 `standing_contact`：静止时按持续支撑轮数返回 0～4，保持该任务原来的正权重。仅原地转向也视为运动，不触发静止奖励。两者命令门限统一为平移模长 0.05、yaw 绝对值 0.05。
-- 默认 trot：FL/RR 同相，FR/RL 偏移 0.5 周期；周期 0.5 s，`stance_ratio=0.55`。每轮前 55% 周期目标为支撑，后 45% 为摆动，摆动间隙为 `0.08*sin(π*swing_progress)` m。0.55 的支撑比例允许切换阶段短暂四轮支撑。
-- 新增 `phase_swing_clearance`，权重 −160：只对摆动轮的实际离地间隙与相位目标的均方误差扣分。轮心高度扣除轮半径 0.08 m 后计算间隙；平地使用环境原点地面高度，其他四类任务在各轮下方射线查询局部地形高度，无效射线屏蔽。`swing_height` 和 `foot_radius`（轮半径）都可在各任务文件单独调整。
-- 关闭原 `feet_gait`、`feet_air_time`、`feet_air_time_variance`、`feet_height`、`feet_height_body`，由上述相位目标负责接触/抬轮协调，避免 0.35 s 腾空阈值及固定足高与 0.5 s 相位目标冲突。其余用户配置的奖励权重保留。
-
-相位步态配置格式与 Dog2 对齐：各地形独立定义 `<地形>_configure_dog_w1_phase_swing_reward(cfg)`，用 `RewTerm(func=PhaseSwingClearance, weight=..., params={...})` 显式列出 `phase_offset=0.5`、`stance_ratio=0.55`、`contact_smoothing=0.07`、`foot_radius=0.08`、`swing_height=0.08` 和 `turn_height_bonus=0.02`。周期、停止参数和门限从该任务的 policy phase 读取。`<地形>_configure_rewards()` 先调用相位配置，再调用独立权重配置，并把偏移、占空比、平滑参数同步到接触奖励；不继承或导入 Dog2 配置。接触切换使用 Dog2 同形式的 sigmoid 平滑窗口，接触奖励为 `1-mean((actual_contact-desired_contact)^2)`；摆动高度误差按 `1-desired_contact` 加权。原地转向（yaw 绝对值大于 0.2，平移小于启动门限）时在摆动最大高度上增加 0.02 m。轮半径使用与 Dog2 相同的字段名 `foot_radius`，保持 DogW1 自己的 0.08 m 数值。
-
-本次修正在 DogW1 本地实现，其他机器人的旧 `mdp.feet_contact` 配置保持原行为。Actor 59 维单帧、HIM 354 维历史、critic 62 维和 estimator teacher 57 维不变。URDF 与奖励语义已经变化，建议开新训练目录验证，不把旧 run 的总奖励与新 run 直接比较。
-
-无仿真数值验证：`python3 -m unittest discover -s tests -p 'test_dog_w1*.py' -v`。测试覆盖持续接触、错误对角组、相位半周期切换、共享时钟、局部 reset、静止/转向、轮半径与局部地形间隙、无效射线及五类任务的配置接线。未安装 PyTorch 时测试使用 NumPy 适配器计算；完整 Isaac Lab 检查仍使用 `tests/check_dog_w1_sim.py`。
-
-### Flat 5000 次训练复盘后的参数修订（2026-11-24）
-
-本小节为 DogW1 Flat 当前配置，覆盖前文相应旧参数；其他地形不变。完整5000次日志分析、窗口对比、修改表和曲线见 [训练复盘](outputs/dog_w1_5000_review/review.md)。
-
-- Flat 相位接触启用 `centered=True`，使用 `mean((2*actual_contact-1)*(2*desired_contact-1))`，范围−1～1，权重+15；其他地形默认保持原0～1打分。四轮持续着地不再稳定获得约半额奖励。新增独立横向速度平方误差项−20，vx/vy命令范围仍为±1 m/s。
-- Flat 高度权重改为−500，目标保持0.36 m；姿态角速度−3，轮力矩−0.1，轮速L2−0.005，关节位置偏差−1。关闭朝上正奖励、轮速绝对值方差及raw关节镜像项，保留flat_orientation惩罚。phase_swing_clearance权重−1500，轮半径0.08 m、swing_height=0.05 m、turn_height_bonus=0.03 m；周期和观测维度不变。
-- 初始roll/pitch范围±0.15 rad，COM三轴±0.01 m，PD增益乘0.9～1.1，reset外力/力矩±2，关闭间隔推搡。启用机身base触地终止和倾角大于1 rad终止。1000步回合不再是必然结果，应结合失败率与固定命令误差判断。
-- 仅 Flat HIM runner 改为 `init_noise_std=0.6`、`entropy_coef=0.003`，其余网络尺寸、学习率、rollout和迭代数保持。建议用 `--run_name=phase_lateral_fix` 开新训练目录，从头验证；新旧总reward不适合直接比较。
-
-已通过21项配置/数值检查，真实仿真与新训练效果尚未验证。配置修改不是已证实的性能提升，下一轮需逐轮比较期望/实际接触和间隙，并观察横向控制是否形成。
+- Flat 的纯前后指令使用实测支撑奖励和腿部站姿约束。横移、转向使用 ATDog 的实际落地腾空时间奖励，并惩罚带方向的轮速差。零指令用四轮持续支撑、腿部站姿和轮子停车制动。
+- Rough、Slope、Sand、Stairs 参考各自的 ATDog 课程，使用实测腾空时间、相对机身轮高和对角轮接触同步。对角接触同步比较传感器测得的接触与腾空时间。
+- Tires 用每个轮子与轮胎的相对位置和实际接触判断抬腿，保留限时限额的滚动推进引导。Wall 用过滤后的墙体接触触发前后腿响应，逐轮检查跨越，再检查四轮落地和机身恢复。
 
 ### 3. 各任务的网络与训练参数
 
 | 任务 | HIM actor 输入 → 输出 | 标准 PPO / CUSRL actor 输入 → 输出 | critic 输入 → 输出 | actor / critic 隐藏层 |
 | --- | --- | --- | --- | --- |
-| Flat | 354 维历史，经估计器组合为 78 → 16 | 59 → 16 | 62 → 1 | 各自 `[512,256,128]` |
-| Rough | 354 维历史，经估计器组合为 78 → 16 | 59 → 16 | 62 → 1 | 各自 `[512,256,128]` |
-| Slope | 354 维历史，经估计器组合为 78 → 16 | 59 → 16 | 62 → 1 | 各自 `[512,256,128]` |
-| Sand | 354 维历史，经估计器组合为 78 → 16 | 59 → 16 | 62 → 1 | 各自 `[512,256,128]` |
-| Stairs | 354 维历史，经估计器组合为 78 → 16 | 59 → 16 | 62 → 1 | 各自 `[512,256,128]` |
+| Flat | 342 维历史，经估计器组合为 76 → 16 | 57 → 16 | 60 → 1 | 各自 `[512,256,128]` |
+| Rough | 342 维历史，经估计器组合为 76 → 16 | 57 → 16 | 60 → 1 | 各自 `[512,256,128]` |
+| Slope | 342 维历史，经估计器组合为 76 → 16 | 57 → 16 | 60 → 1 | 各自 `[512,256,128]` |
+| Sand | 342 维历史，经估计器组合为 76 → 16 | 57 → 16 | 60 → 1 | 各自 `[512,256,128]` |
+| Stairs | 342 维历史，经估计器组合为 76 → 16 | 57 → 16 | 60 → 1 | 各自 `[512,256,128]` |
+| Tires | 342 维历史，经估计器组合为 76 → 16 | 57 → 16 | 60 → 1 | 各自 `[512,256,128]` |
+| Wall | 342 维历史，经估计器组合为 76 → 16 | 57 → 16 | 60 → 1 | 各自 `[512,256,128]` |
 
-所有网络使用 ELU。RSL-RL PPO / HIM 的输出为 16 维高斯均值，16 个可学习标准差初值为 1.0；actor / critic 均关闭运行均值方差归一化，使用观测项的固定缩放。CUSRL 使用 `Mlp.Factory`、`NormalDist.Factory`，actor / critic backbone 的 `ends_with_activation=True`，优化器为 AdamW。
+所有网络使用 ELU。RSL-RL PPO / HIM 的输出为 16 维高斯均值，标准差可训练，Flat HIM 初值为 0.6，其余初值为 1.0；actor / critic 均关闭运行均值方差归一化，使用观测项的固定缩放。CUSRL 使用 `Mlp.Factory`、`NormalDist.Factory`，actor / critic backbone 的 `ends_with_activation=True`，优化器为 AdamW。
 
 HIM 的估计器与网络尺寸：
 
 | 模块 | 输入 → 隐藏层 → 输出 | 用途 |
 | --- | --- | --- |
-| Student encoder | 354 → 128 → 64 → 19 | 历史编码：3 维估计线速度 + 16 维 latent |
+| Student encoder | 342 → 128 → 64 → 19 | 历史编码：3 维估计线速度 + 16 维 latent |
 | Teacher target 网络 | 57 → 128 → 64 → 16 | 编码下一步 critic 特征，生成对比学习目标 |
-| Actor | 78 → 512 → 256 → 128 → 16 | 当前帧 59 + 估计速度 3 + latent 16 |
-| Critic | 62 → 512 → 256 → 128 → 1 | 价值估计 |
+| Actor | 76 → 512 → 256 → 128 → 16 | 当前帧 57 + 估计速度 3 + latent 16 |
+| Critic | 60 → 512 → 256 → 128 → 1 | 价值估计 |
 
-Teacher 选项与 Dog2 一致：依次读取 `base_ang_vel`、`projected_gravity`、`joint_pos`、`joint_vel`、`actions`、`base_lin_vel`，共 `3+3+16+16+16+3=57` 维，不使用 phase 和命令作为 teacher target。对应 critic 切片为 `[3:6]、[6:9]、[12:28]、[28:44]、[44:60]、[0:3]`；速度回归单独读取 `[0:3]`。这些切片由 HIM wrapper / runner 根据实际字段布局推导，不在任务代码中写死。估计器 lr=1e-3、max_grad_norm=10、prototype 数=32、temperature=3.0；速度损失系数=1.0，swap 损失系数=0.1。
+Teacher 选项与 Dog2 一致：依次读取 `base_ang_vel`、`projected_gravity`、`joint_pos`、`joint_vel`、`actions`、`base_lin_vel`，共 `3+3+16+16+16+3=57` 维，命令只作为策略输入。对应 critic 切片为 `[3:6]、[6:9]、[12:28]、[28:44]、[44:60]、[0:3]`；速度回归单独读取 `[0:3]`。这些切片由 HIM wrapper / runner 根据实际字段布局推导，不在任务代码中写死。估计器 lr=1e-3、max_grad_norm=10、prototype 数=32、temperature=3.0；速度损失系数=1.0，swap 损失系数=0.1。
 
-五个任务的 RSL-RL PPO / HIM 均为每次 rollout 24 步，保存间隔 100，学习率 1e-3，adaptive schedule，entropy_coef=0.01，5 epochs、4 minibatches，gamma=0.99、lambda=0.95、clip=0.2、desired_kl=0.01、max_grad_norm=1.0。Flat 默认 5000 次迭代，其余 20000。CUSRL 每次更新 24 步、保存间隔 100，lr=1e-3、entropy 权重 0.008，5 epochs、4 minibatches，其余详见对应 `TrainerCfg`。
+七个任务的 RSL-RL PPO / HIM 均为每次 rollout 24 步，保存间隔 100，学习率 1e-3，adaptive schedule，entropy_coef 通常为 0.01，Flat 和 Wall 的 HIM 为 0.003，Tires 的 HIM 为 0.005。训练使用 5 epochs、4 minibatches，gamma=0.99、lambda=0.95、clip=0.2、desired_kl=0.01、max_grad_norm=1.0。Flat 默认 5000 次迭代，Wall 10000，其余 20000。CUSRL 每次更新 24 步、保存间隔 100，lr=1e-3、entropy 权重 0.008，5 epochs、4 minibatches，其余详见对应 `TrainerCfg`。
 
 ### 4. 评估与导出教程
 
@@ -577,7 +542,7 @@ Teacher 选项与 Dog2 一致：依次读取 `base_ang_vel`、`projected_gravity
 /workspace/isaaclab/isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py \
   --task=RobotLab-Isaac-Velocity-Flat-ATDog-DogW1-v0 \
   --agent=rsl_rl_him_cfg_entry_point \
-  --checkpoint=/workspace/isaaclab_extension_template/logs/rsl_rl/atdog_dog_w1_flat_him/2026-11-24_12-00-00/model_4900.pt \
+  --checkpoint=/workspace/isaaclab_extension_template/logs/rsl_rl/atdog_dog_w1_flat_him/新布局运行目录/model_4900.pt \
   --num_envs=1 --headless --export_only
 ```
 
@@ -588,13 +553,13 @@ HIM 的导出文件位于 checkpoint 同级的 `exported/`：
 | 文件 | 内容 |
 | --- | --- |
 | `policy.pt` | TorchScript，融合 estimator encoder 与 actor |
-| `policy.onnx` | ONNX opset 17，输入 `obs_history` 为 float32 `[1,354]`，输出 `actions` 为 `[1,16]` |
-| `policy_metadata.json` | 59 维单帧、6 帧历史、62 维 critic、16 动作、各项布局/缩放、teacher 切片、观测契约、周期等 |
-| `at_robot_lab_history.yaml` | 部署侧历史配置片段：`num_observations=59`、`expected_policy_input_dim=354`、`observations_history=[5,4,3,2,1,0]` |
+| `policy.onnx` | ONNX opset 17，输入 `obs_history` 为 float32 `[1,342]`，输出 `actions` 为 `[1,16]` |
+| `policy_metadata.json` | 57 维单帧、6 帧历史、60 维 critic、16 动作、各项布局/缩放、teacher 切片及观测契约 |
+| `at_robot_lab_history.yaml` | 部署侧历史配置片段：`num_observations=57`、`expected_policy_input_dim=342`、`observations_history=[5,4,3,2,1,0]` |
 
-部署侧按从旧到新顺序构造六帧，每帧严格遵循上面的 59 维布局，当前帧放最后；模型内部自行估计 3 维速度和 16 维 latent，部署输入不包含 critic 或真实线速度。模型输出仍是动作，需要按上面的 12 个位置目标和 4 个轮速目标进行缩放、偏置和关节映射。标准 PPO 导出输入为 59 维单帧、输出为 16 维，不包含 HIM 估计器与历史。
+部署侧按从旧到新顺序构造六帧，每帧严格遵循上面的 57 维布局，当前帧放最后；模型内部自行估计 3 维速度和 16 维 latent，部署输入不包含 critic 或真实线速度。模型输出仍是动作，需要按上面的 12 个位置目标和 4 个轮速目标进行缩放、偏置和关节映射。标准 PPO 导出输入为 57 维单帧、输出为 16 维，不包含 HIM 估计器与历史。
 
-DogW1 当前使用本地 `DogW1Phase`，导出信息含 `gait_cycle_time=0.5`；它没有命令模块的 `gait_clock`，因此当前不会额外导出 Dog2 的 `gait_clock.py`。部署端应按本节门控、更新和 reset 规则重建相位；仅配置一个不受命令门控的正弦周期不能复现训练输入。完整参数可核对 `policy_metadata.json` 的 `observation_contract` 与本地 `phase_observations.py`。
+部署按新导出的 `policy_metadata.json` 组装观测。同步把部署端单帧和历史输入更新为 57 和 342 维，并去掉相位拼接及步态时钟配置。
 
 ### 5. 配置检查与仿真检查
 
@@ -604,13 +569,13 @@ DogW1 当前使用本地 `DogW1Phase`，导出信息含 `gait_cycle_time=0.5`；
 python3 -m unittest discover -s tests -p test_dog_w1_configs.py -v
 ```
 
-在已安装 Isaac Lab / Isaac Sim 的环境中运行以下检查，加载五套任务配置，再用四个平地环境验证 354 / 59 / 62 / 16 维接线、估计器更新与 JIT 导出一致性：
+在已安装 Isaac Lab / Isaac Sim 的环境中运行以下检查，加载七套任务配置，再用四个平地环境验证 342 / 57 / 60 / 16 维接线、估计器更新与 JIT 导出一致性：
 
 ```bash
 /workspace/isaaclab/isaaclab.sh -p tests/check_dog_w1_sim.py --headless
 ```
 
-本次编辑环境已通过配置检查；该环境未安装 Isaac Lab / PyTorch，仿真、实际训练和模型导出检查尚未执行。
+本次编辑环境已通过配置检查；当前运行环境缺少可用的 Isaac Sim，仿真、实际训练和模型导出检查尚未执行。
 
 ## 开始训练
 
@@ -827,7 +792,7 @@ joint_acc 惩罚约 −38.45，明显大于五项楼梯惩罚。
 
 本次仅调整 DogW1 Flat，保留其他任务及用户已有的动作符号、奖励权重修改。
 
-- `feet_slide` 改用本地 `wheel_ground_slip`：在水平静止地面假设下，接触点速度为 `v_com + ω_body × (p_wheel_center - p_com - radius*world_Z)`。使用轮刚体完整世界角速度，包含轮子自转；按当前接触时间门控，惩罚地面切向速度。相同机身平移不再抵消真实滑移；左右轮符号无需手工填写。该近似用于 Flat 水平面，不用于坡面法向或移动地面。半径同步读取本任务 `phase_swing_clearance.params["foot_radius"]`。
+- `feet_slide` 改用本地 `wheel_ground_slip`：在水平静止地面假设下，接触点速度为 `v_com + ω_body × (p_wheel_center - p_com - radius*world_Z)`。使用轮刚体完整世界角速度，包含轮子自转；按当前接触时间门控，惩罚地面切向速度。相同机身平移不再抵消真实滑移；左右轮符号无需手工填写。该近似用于 Flat 水平面，不用于坡面法向或移动地面。半径由本任务的滑移奖励参数设置。
 - Flat 使用本地 `DogW1VelocityCommand`，保留原地转向与 heading 控制，静止采样由上游 `is_standing_env` 处理，不再根据线速度大小无条件清零 yaw。未修改共享命令类，其他任务行为保持。
 - `wheel_vel_zero_cmd_l2` 改用本地 `stationary_wheel_velocity`，与相位和制动共同使用平移模长0.05、yaw绝对值0.05门限；两者均低于门限才静止，纯转向不锁轮。
 - Flat 轮动作改为 `DogW1WheelVelocityActionCfg`：每个物理步静止时强制速度目标为零，首次停车捕获轮角，使用Kp=20、Kd=2、最大附加力矩15 Nm的位置保持制动；运动时清除制动力矩、恢复策略速度目标，reset后重新捕获角度。PhysX原速度驱动和电机总限幅仍在，这是有限力矩伺服制动，不能保证任意外力下绝对零位移。
@@ -844,7 +809,7 @@ Flat增加Dog2式静止稳定项：腿速均方−0.5、腿部相对默认角度
 
 参考Dog2 FlatDomainRand的15～20 s推搡间隔，在DogW1 Flat加入±0.2 m/s的xy速度扰动（Dog2为±0.5），静止采样比例提高到15%。这是恢复训练样本，不保证任何外力下都能站稳；超过倾倒终止阈值仍会重置。先验证小扰动恢复，再增加力度。没有修改执行器PD或硬件增益。
 
-只变更Flat训练奖励和扰动，不改变59/354维观测、16维动作或导出策略解析；部署性能需重新训练并回放验证。部署若未同步现有停车制动、关节符号和控制增益，仍可能影响实际平衡，不能仅靠本次奖励修改解决。数值/配置检查通过，尚未运行Isaac仿真推搡实验。
+这次历史调整使用当时的 59/354 维观测和 16 维动作；部署性能需重新训练并回放验证。部署若未同步现有停车制动、关节符号和控制增益，仍可能影响实际平衡，不能仅靠本次奖励修改解决。数值/配置检查通过，尚未运行Isaac仿真推搡实验。
 
 
 ## DogW1 外力及外力矩扰动更新（2026-11-26）
@@ -869,11 +834,11 @@ wall_x = 1.0          # 墙体中心 X，m
 
 ### 策略接口和环境配置
 
-第一版是**固定墙、本体感知输入**实验：actor59维单帧、HIM6帧354维、critic62维、16动作，网络与Flat一致，未加入真实墙距/高度或足端高度观测，部署输入格式不变。HIM估计器仍使用57维teacher目标。可从Flat checkpoint初始化；继承的是本地Flat配置，未切换分支或修改已有checkpoint。该版本对墙距、尺寸的泛化没有保证。
+Wall 使用与当前 Flat 相同的本体感知接口。Actor 单帧 57 维、HIM 六帧 342 维、Critic 60 维，动作 16 维，估计器监督目标 57 维。可用新版 Flat checkpoint 初始化。
 
 每回合12 s，固定朝世界+X：vx范围0.25～0.4 m/s、vy=0、heading=0，yaw纠偏限制±0.4 rad/s；初始位置xy±2 cm、姿态±0.03 rad。关闭持久外力/力矩、定时速度推搡和质心随机化，其他继承的动力学随机化保持，先验证基本攀越。
 
-Wall关闭固定机身高度奖励、原Flat地面相位间隙和水平地面滑移奖励，避免踩上墙顶时被错误惩罚；减轻水平姿态、竖直速度和关节默认姿态约束，保留非轮接触惩罚和base触地终止。倾倒阈值放宽到1.4 rad。相位观测和相位接触项保留，权重降到3，允许攀越时暂时偏离trot。
+Wall 减轻水平姿态、竖直速度和默认关节姿态约束，关闭固定机身高度和水平地面滑移项。运动中实测支撑奖励在两轮接地时达到上限，给其他轮留出抬升空间。短时机身触墙允许触发翻越，持续顶墙和倾倒会结束回合。
 
 ### 专有奖励与完成判定
 
@@ -922,14 +887,14 @@ play沿用HIM导出机制；部署必须保留现有相位、关节符号和停�
 
 ### Wall 奖励参数集中配置
 
-Wall 全部奖励配方位于 `dog_w1/wall_env_cfg.py`：`wall_configure_task_reward_values()` 设置基础项权重与参数；`wall_configure_dog_w1_phase_swing_reward()` 设置相位参数（Wall 默认关闭地面间隙项）；`wall_configure_rewards()` 组装接触、稳定和翻墙专有奖励。Wall 在继承场景/动作后重新创建奖励配置，因此 Flat 后续奖励调参不会隐式改变 Wall。
+Wall 全部奖励配方位于 `dog_w1/wall_env_cfg.py`：`wall_configure_task_reward_values()` 设置基础项权重与参数；`wall_configure_rewards()` 组装接触、稳定和翻墙专有奖励。Wall 在继承场景/动作后重新创建奖励配置，因此 Flat 后续奖励调参不会隐式改变 Wall。
 
 翻墙进度系数、一次性成功奖金、越墙余量、落地高度/姿态/速度门限、稳定持续时间，以及轮足/机身间隙的检测窗口和安全余量均显式放在本文件的 `RewTerm.params` 中。`wall_rewards.py` 仅保留计算逻辑，数值参数从配置传入；终止通道边界也在 `wall_env_cfg.py` 的 `DoneTerm.params` 中设置。
 
 
 ### Wall 接触触发越障响应（2026-11-26）
 
-Wall 新增 `wall_response.py` 的 `WallContactState`，全部可调门限与权重仍集中于 `wall_env_cfg.py::wall_configure_rewards()`。Actor/critic 输入维度不变；训练端的触发状态来自过滤物理接触，不是仅凭距离。当前策略仍属无显式墙体观测的本体感知实验，状态机不会直接修改动作。
+Wall 新增 `wall_response.py` 的 `WallContactState`，全部可调门限与权重仍集中于 `wall_env_cfg.py::wall_configure_rewards()`。翻越触发来自经过墙体过滤的物理接触。当前策略仍属无显式墙体观测的本体感知实验，状态机不会直接修改动作。
 
 每个前腿 thigh/calf/foot 和机身base分别建立独立ContactSensor，只过滤`{ENV_REGEX_NS}/Wall`；四个轮子也各有墙体过滤传感器。每个传感器只挂一个刚体，符合Isaac Lab one-to-many过滤限制。地面接触不会触发；读不到force_matrix_w时直接报错，不静默回退成任意接触。
 
@@ -938,7 +903,7 @@ Wall 新增 `wall_response.py` 的 `WallContactState`，全部可调门限与权
 | 日志奖励项 | 权重 | 约束 |
 | --- | ---: | --- |
 | wall_response_hip | +1 | 当前阶段腿外摆目标0.15 rad、sigma0.12；靠墙且实际创造向前进度才奖励 |
-| wall_response_lift | +3 | 当前阶段腿、靠墙、摆动相且实际未接触；轮心目标=墙高+轮半径+3 cm，sigma0.06；必须伴随轮心或机身新的前向进度 |
+| wall_response_lift | +3 | 当前前腿或后腿阶段、靠墙、实际离地且该轮尚未跨过墙；轮心目标=墙高+轮半径+3 cm，sigma0.06；必须伴随轮心或机身新的前向进度 |
 | wall_response_wheel | +1 | 接触、靠墙、机身确实推进；世界+X等效滚动速度目标0.4 m/s，sigma0.2，不按四轮原始关节速度同号比较 |
 | wall_response_progress | +3 | 只奖励响应阶段机身x历史新高的增量，不奖励往返刷进度 |
 | wall_response_clear | +4 | 每个轮子首次越过后表面且轮底高于墙顶余量发放一次，按1/dt还原离散奖金 |
@@ -946,6 +911,6 @@ Wall 新增 `wall_response.py` 的 `WallContactState`，全部可调门限与权
 | wall_response_collision | −0.1 | base过滤墙接触超阈力，单步力截断50 N；持续顶墙另有终止 |
 | wall_response_recovery | +2 | 全部越墙后鼓励机身朝上及小角速度，持续到稳定成功终止 |
 
-髋关节外摆符号按FL/FR/RL/RR为`[+1,-1,-1,+1]`，相对默认角度计算；轮驱动使用实际世界角速度Y乘轮半径，因此自动包含左右镜像。上述有界奖励不直接鼓励“外摆越大/轮速越高越好”。抬轮窗口使用相位与实际接触双门控；完全不前进时不会靠髋外摆/高速空转获得动作奖励。新进度与首次足端跨墙使用单步缓存，重复读取不会再次推进状态，局部reset独立清零。
+髋关节外摆符号按FL/FR/RL/RR为`[+1,-1,-1,+1]`，相对默认角度计算；轮驱动使用实际世界角速度Y乘轮半径，因此自动包含左右镜像。上述有界奖励不直接鼓励“外摆越大/轮速越高越好”。抬轮窗口根据墙体位置、实际接触和跨越进度计算。完全不前进时不会靠髋外摆/高速空转获得动作奖励。新进度与首次足端跨墙使用单步缓存，重复读取不会再次推进状态，局部reset独立清零。
 
 滑移项采用单接触法向近似；同时接触墙和地面时优先使用过滤墙法向，不等同于完整多接触力学重建。真实传感器接线、碰撞及攀越效果仍需在Isaac Lab运行`tests/check_dog_w1_wall_sim.py`验证。数值回归覆盖接触锁存、地面不触发、前后腿切换、跨墙一次奖励、超时、持续顶墙、外摆有界性、无进度无驱动奖励、不同表面法向滑移及局部reset。

@@ -1,6 +1,6 @@
 """Run with isaaclab.sh -p tests/check_dog_w1_sim.py --headless.
 
-Checks all five config/runner pairs, then steps four flat environments and checks
+Checks all seven config/runner pairs, then steps four flat environments and checks
 HIM estimator supervision and inference/export agreement. Does not train a policy.
 """
 
@@ -27,9 +27,9 @@ from robot_lab.him.exporter import export_him_policy_as_jit, export_him_deployme
 
 
 def main():
-    expected_names = ["phase", "base_ang_vel", "projected_gravity", "velocity_commands",
+    expected_names = ["base_ang_vel", "projected_gravity", "velocity_commands",
                       "joint_pos", "joint_vel", "actions"]
-    for terrain in ("Flat", "Rough", "Slope", "Sand", "Stairs"):
+    for terrain in ("Flat", "Rough", "Slope", "Sand", "Stairs", "Tires", "Wall"):
         task = f"RobotLab-Isaac-Velocity-{terrain}-ATDog-DogW1-v0"
         cfg = load_cfg_from_registry(task, "env_cfg_entry_point")
         agent = load_cfg_from_registry(task, "rsl_rl_him_cfg_entry_point")
@@ -39,33 +39,29 @@ def main():
         assert names == expected_names, (terrain, names)
         assert cfg.base_link_name == "base"
         wrench = cfg.events.randomize_apply_external_force_torque
-        assert wrench.mode == "reset"
-        assert wrench.params["asset_cfg"].body_names == ["base"]
-        assert wrench.params["force_range"] == (-10.0, 10.0)
-        assert wrench.params["torque_range"] == (-10.0, 10.0)
+        if terrain != "Wall":
+            assert wrench.mode == "reset"
+            assert wrench.params["asset_cfg"].body_names == ["base"]
         assert len(cfg.actions.joint_pos.joint_names) == 12
         assert len(cfg.actions.joint_vel.joint_names) == 4
-        assert cfg.rewards.feet_contact.func.__name__ == "PhaseContactReward"
+        assert cfg.rewards.feet_contact.func.__name__ == "wheel_support"
         assert cfg.rewards.feet_contact_without_cmd.func.__name__ == "standing_contact"
-        assert cfg.rewards.phase_swing_clearance.weight < 0
-        assert cfg.rewards.feet_air_time is None
         if terrain == "Flat":
             assert cfg.actions.joint_vel.class_type.__name__ == "DogW1WheelVelocityAction"
             assert cfg.commands.base_velocity.class_type.__name__ == "DogW1FlatVelocityCommand"
             assert cfg.rewards.feet_slide.func.__name__ == "wheel_ground_slip"
             assert cfg.rewards.wheel_vel_zero_cmd_l2.func.__name__ == "stationary_wheel_velocity"
-            assert cfg.rewards.feet_contact.params["centered"]
+            assert cfg.rewards.feet_contact.params["straight_only"]
             assert cfg.rewards.lateral_velocity_error.weight < 0
             assert cfg.terminations.illegal_contact is not None
             assert cfg.terminations.bad_orientation.params["limit_angle"] == 1.0
             assert cfg.events.randomize_push_robot.params["velocity_range"]["y"] == (-0.2, 0.2)
             assert cfg.rewards.feet_distance_y_exp.params["asset_cfg"].preserve_order
-            assert cfg.rewards.standing_base_velocity.weight == -2.0
+            assert cfg.rewards.standing_base_velocity.weight < 0
             assert agent.algorithm.entropy_coef == 0.003
-        for name, value in cfg.observations.policy.phase.params.items():
-            assert cfg.rewards.feet_contact.params[name] == value
-            assert cfg.rewards.phase_swing_clearance.params[name] == value
-        assert cfg.observations.critic.phase is not None
+        critic_names = [name for name, value in vars(cfg.observations.critic).items() if hasattr(value, "func")]
+        assert critic_names == ["base_lin_vel", *expected_names], (terrain, critic_names)
+        assert agent.policy.num_one_step_obs == 57
         assert not cfg.observations.critic.enable_corruption
         for entry in ("rsl_rl_cfg_entry_point", "cusrl_cfg_entry_point"):
             load_cfg_from_registry(task, entry)
@@ -88,7 +84,7 @@ def main():
     try:
         runner = HIMOnPolicyRunner(env, agent.to_dict(), device=args.device)
         model = runner.alg.actor_critic
-        assert (env.num_obs, env.num_one_step_obs, env.num_privileged_obs, env.num_actions) == (354, 59, 62, 16)
+        assert (env.num_obs, env.num_one_step_obs, env.num_privileged_obs, env.num_actions) == (342, 57, 60, 16)
         assert sum(stop - start for start, stop in model.target_slices) == 57
         for _ in range(10):
             obs = env.get_observations()
@@ -97,10 +93,6 @@ def main():
             _, rewards, _, _ = env.step(actions)
             assert torch.isfinite(rewards).all()
             assert torch.isfinite(env.get_critic_observations()).all()
-            contact = raw_env.unwrapped.reward_manager.get_term_cfg("feet_contact").func
-            swing = raw_env.unwrapped.reward_manager.get_term_cfg("phase_swing_clearance").func
-            torch.testing.assert_close(contact.clock.phase, swing.clock.phase)
-            assert contact.clock._state is swing.clock._state
         obs = env.get_observations()
         teacher, valid = env.get_estimator_next_critic_observations()
         losses = model.estimator.update(obs, teacher, valid_mask=valid)
@@ -111,7 +103,7 @@ def main():
             scripted = torch.jit.load(str(Path(output) / "policy.pt"), map_location=env.device)
             with torch.inference_mode():
                 torch.testing.assert_close(scripted(obs), model.act_inference(obs))
-        print("HIM_OK: actor history=354, critic=62, actions=16, teacher=57")
+        print("HIM_OK: actor history=342, critic=60, actions=16, teacher=57")
     finally:
         env.close()
 

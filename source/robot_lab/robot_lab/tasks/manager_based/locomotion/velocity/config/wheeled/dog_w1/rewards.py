@@ -1,36 +1,9 @@
-"""dog_w1 contact and clearance targets driven by the observation phase."""
-
-import math
+"""DogW1 wheel contact, sliding and standing rewards."""
 
 import torch
-from isaaclab.managers import ManagerTermBase, SceneEntityCfg
-from isaaclab.sensors import RayCaster
 
-from robot_lab.terrain_raycast import raycast_mesh
-from .phase_observations import DogW1Phase, moving_command
-
-
-FOOT_ORDER = ["FL_foot", "FR_foot", "RL_foot", "RR_foot"]
-
-
-def phase_gait_targets(phase, stance_ratio, swing_height, phase_offset=0.5, contact_smoothing=0.0):
-    """FL/RR are synchronous; FR/RL lag half a cycle. Heights are above support."""
-    if not 0.5 <= stance_ratio < 1.0:
-        raise ValueError("dog_w1 stance_ratio must be in [0.5, 1.0).")
-    if not 0.0 <= phase_offset < 1.0:
-        raise ValueError("dog_w1 phase_offset must be in [0, 1).")
-    if contact_smoothing < 0:
-        raise ValueError("dog_w1 contact_smoothing must be nonnegative.")
-    opposite = (phase + phase_offset) % 1.0
-    leg_phase = torch.stack((phase, opposite, opposite, phase), dim=1)
-    stance = leg_phase < stance_ratio
-    if contact_smoothing > 0:
-        # Same smooth contact window as dog2's PhaseSwingClearance.
-        score = torch.cos(2 * math.pi * (leg_phase - 0.5 * stance_ratio))
-        stance = torch.sigmoid((score - math.cos(math.pi * stance_ratio)) / contact_smoothing)
-    swing = ((leg_phase - stance_ratio) / (1.0 - stance_ratio)).clamp(0.0, 1.0)
-    clearance = swing_height * torch.sin(math.pi * swing)
-    return stance, clearance
+from robot_lab.tasks.manager_based.locomotion.velocity.mdp.rewards import feet_air_time
+from .commands import moving_command
 
 
 def stepping_command(command, lateral_threshold, yaw_threshold):
@@ -48,103 +21,35 @@ def standing_contact(env, command_name, sensor_cfg, translation_threshold=0.05, 
     return contacts.float().sum(dim=1) * stationary * upright
 
 
-class PhaseContactReward(ManagerTermBase):
-    """Reward each wheel matching its phase-dependent stance/swing state."""
-
-    def __init__(self, cfg, env):
-        super().__init__(cfg, env)
-        if list(cfg.params["sensor_cfg"].body_names) != FOOT_ORDER:
-            raise ValueError("PhaseContactReward requires ordered FL, FR, RL, RR wheel contacts.")
-        self.clock = DogW1Phase(cfg, env)
-        self.debug_metrics = {}
-
-    def reset(self, env_ids=None):
-        self.clock.reset(env_ids)
-
-    def __call__(self, env, sensor_cfg, command_name, cycle_time, stop_cycle_time, stop_duration,
-                 translation_threshold, yaw_threshold, stance_ratio, phase_offset=0.5, contact_smoothing=0.07, centered=False,
-                 lateral_gait_threshold=None, reward_rolling_support=True):
-        phase_features = self.clock(env, command_name, cycle_time, stop_cycle_time, stop_duration,
-                                    translation_threshold, yaw_threshold)
-        phase = self.clock.phase
-        stance, _ = phase_gait_targets(phase, stance_ratio, 0.0, phase_offset, contact_smoothing)
-        command = env.command_manager.get_command(command_name)
-        if lateral_gait_threshold is not None:
-            stepping = stepping_command(command, lateral_gait_threshold, yaw_threshold)
-            stance = torch.where(stepping[:, None], stance, torch.ones_like(stance))
-        contact = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] > 0.0
-        match = 1.0 - (contact.float() - stance.float()).square().mean(dim=1)
-        if centered:
-            # Per wheel: +1 for correct support/swing, -1 for wrong state.
-            # Four permanently grounded wheels no longer receive ~half the maximum.
-            match = ((2.0 * contact.float() - 1.0) * (2.0 * stance.float() - 1.0)).mean(dim=1)
-        moving = moving_command(command, translation_threshold, yaw_threshold)
-        if lateral_gait_threshold is not None and not reward_rolling_support:
-            moving = moving & stepping
-        upright = (-env.scene["robot"].data.projected_gravity_b[:, 2]).clamp(0.0, 0.7) / 0.7
-        self.debug_metrics = {"desired_contact": stance.detach(), "actual_contact": contact.detach(),
-                              "phase": phase_features.detach()}
-        return match * moving * upright
+def wheel_support(env, command_name, sensor_cfg, support_wheels,
+                  translation_threshold=0.05, yaw_threshold=0.05, straight_only=False):
+    """Reward measured wheel support during motion."""
+    command = env.command_manager.get_command(command_name)
+    enabled = moving_command(command, translation_threshold, yaw_threshold)
+    if straight_only:
+        enabled &= ~stepping_command(command, translation_threshold, yaw_threshold)
+    contact = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] > 0.0
+    support = contact.sum(dim=1).clamp(max=support_wheels) / support_wheels
+    upright = (-env.scene["robot"].data.projected_gravity_b[:, 2]).clamp(0.0, 0.7) / 0.7
+    return support * upright * enabled
 
 
-class PhaseSwingClearance(ManagerTermBase):
-    """Track a sine lift in swing, using terrain height under each wheel center."""
+def stepping_air_time(env, command_name, threshold, sensor_cfg, lateral_gait_threshold, yaw_threshold):
+    """Use ATDog's touchdown reward for lateral and turning commands on flat ground."""
+    command = env.command_manager.get_command(command_name)
+    stepping = stepping_command(command, lateral_gait_threshold, yaw_threshold)
+    return feet_air_time(env, command_name, sensor_cfg, threshold) * stepping
 
-    def __init__(self, cfg, env):
-        super().__init__(cfg, env)
-        if list(cfg.params["asset_cfg"].body_names) != FOOT_ORDER:
-            raise ValueError("PhaseSwingClearance requires ordered FL, FR, RL, RR wheel bodies.")
-        self.clock = DogW1Phase(cfg, env)
-        terrain_cfg = cfg.params.get("terrain_sensor_cfg")
-        self.scanner = env.scene.sensors[terrain_cfg.name] if terrain_cfg is not None else None
-        self.mesh = None
-        self.debug_metrics = {}
 
-    def reset(self, env_ids=None):
-        self.clock.reset(env_ids)
-
-    def __call__(self, env, asset_cfg, command_name, cycle_time, stop_cycle_time, stop_duration,
-                 translation_threshold, yaw_threshold, stance_ratio, swing_height, foot_radius,
-                 phase_offset=0.5, contact_smoothing=0.07, turn_height_bonus=0.0, terrain_sensor_cfg=None,
-                 max_ground_clearance=None, lateral_gait_threshold=None):
-        self.clock(env, command_name, cycle_time, stop_cycle_time, stop_duration,
-                   translation_threshold, yaw_threshold)
-        command = env.command_manager.get_command(command_name)
-        turning = ((command[:, 2].abs() > 0.2)
-                   & (torch.linalg.vector_norm(command[:, :2], dim=1) < translation_threshold))
-        lift_height = swing_height + turn_height_bonus * turning[:, None]
-        stance, target = phase_gait_targets(
-            self.clock.phase, stance_ratio, lift_height, phase_offset, contact_smoothing,
-        )
-        asset = env.scene[asset_cfg.name]
-        positions = asset.data.body_pos_w[:, asset_cfg.body_ids]
-        terrain_height = env.scene.env_origins[:, 2:3].expand_as(target)
-        valid = torch.ones_like(target, dtype=torch.bool)
-        if terrain_sensor_cfg is not None:
-            if self.mesh is None:
-                self.mesh = RayCaster.meshes[self.scanner.cfg.mesh_prim_paths[0]]
-            starts = positions.clone()
-            starts[..., 2] = torch.maximum(positions[..., 2], asset.data.root_pos_w[:, None, 2]) + 0.5
-            directions = torch.zeros_like(starts)
-            directions[..., 2] = -1.0
-            hits, _, normals, _ = raycast_mesh(starts, directions, mesh=self.mesh,
-                                               max_dist=3.0, return_normal=True)
-            valid = torch.isfinite(hits).all(dim=-1) & torch.isfinite(normals).all(dim=-1) & (normals[..., 2].abs() > 0.5)
-            terrain_height = torch.where(valid, hits[..., 2], terrain_height)
-        if max_ground_clearance is not None:
-            # Tires: do not ask for another full swing height above the tire top.
-            ceiling = env.scene.env_origins[:, 2:3] + max_ground_clearance
-            target = torch.minimum(terrain_height + target, ceiling) - terrain_height
-        clearance = positions[..., 2] - terrain_height - foot_radius
-        swing = (1.0 - stance.float()) * valid
-        error = ((clearance - target).square() * swing).sum(dim=1) / swing.sum(dim=1).clamp_min(1)
-        moving = moving_command(command, translation_threshold, yaw_threshold)
-        self.debug_metrics = {"phase": self.clock.phase.detach(), "desired_contact": stance.detach(),
-                              "target_clearance": target.detach(), "clearance": clearance.detach(),
-                              "terrain_valid": valid.detach()}
-        if lateral_gait_threshold is not None:
-            moving = stepping_command(command, lateral_gait_threshold, yaw_threshold)
-        return error * moving
+def stepping_wheel_differential(env, command_name, asset_cfg, wheel_radius, lateral_gait_threshold, yaw_threshold):
+    """Discourage differential wheel steering when lateral motion or yaw calls for steps."""
+    robot = env.scene[asset_cfg.name]
+    heading = robot.data.heading_w
+    lateral_axis = torch.stack((-torch.sin(heading), torch.cos(heading)), dim=1)
+    angular_velocity = robot.data.body_ang_vel_w[:, asset_cfg.body_ids, :2]
+    rolling_speed = wheel_radius * (angular_velocity * lateral_axis[:, None, :]).sum(dim=2)
+    command = env.command_manager.get_command(command_name)
+    return rolling_speed.var(dim=1, unbiased=False) * stepping_command(command, lateral_gait_threshold, yaw_threshold)
 
 
 def lateral_velocity_error(env, command_name, asset_cfg):

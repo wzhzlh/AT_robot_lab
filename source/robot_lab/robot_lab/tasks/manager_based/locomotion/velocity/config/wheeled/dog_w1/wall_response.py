@@ -2,7 +2,6 @@
 
 import torch
 from isaaclab.managers import ManagerTermBase
-from .phase_observations import DogW1Phase
 
 
 def response_transition(stage, elapsed, force, crossed, cleared, triggered, dt, threshold, timeout):
@@ -37,7 +36,6 @@ class WallContactState(ManagerTermBase):
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
         self.params = cfg.params
-        self.clock = DogW1Phase(cfg, env)
         self.stage = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
         self.elapsed = torch.zeros(env.num_envs, device=env.device)
         self.triggered = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
@@ -56,7 +54,6 @@ class WallContactState(ManagerTermBase):
             tensor[ids] = 0
         for value in self.values.values():
             value[ids] = 0
-        self.clock.reset(env_ids)
 
     def evaluate(self, env):
         if self.last_step == env.common_step_counter:
@@ -106,20 +103,13 @@ class WallContactState(ManagerTermBase):
         near = (feet[..., 0] - p["wall_x"]).abs() < p["wall_thickness"] / 2 + p["near_margin"]
         forward = (dx / (env.step_dt * p["target_speed"])).clamp(0., 1.)
         foot_forward = (foot_dx / (env.step_dt * p["target_speed"])).clamp(0., 1.)
-        phase_params = {key: p[key] for key in ("command_name", "cycle_time", "stop_cycle_time",
-                       "stop_duration", "translation_threshold", "yaw_threshold")}
-        self.clock(env, **phase_params)
-        phase = self.clock.phase
-        opposite = (phase + p["phase_offset"]) % 1.
-        leg_phase = torch.stack((phase, opposite, opposite, phase), dim=1)
-        swing = leg_phase >= p["stance_ratio"]
         contact = env.scene.sensors[p["contact_cfg"].name].data.current_contact_time[:, p["contact_cfg"].body_ids] > 0.
         hip = data.joint_pos[:, p["hip_cfg"].joint_ids] - data.default_joint_pos[:, p["hip_cfg"].joint_ids]
         signs = torch.tensor(p["hip_outward_signs"], device=env.device)
         hip_score = torch.exp(-.5 * ((hip * signs - p["hip_target"]) / p["hip_sigma"]).square())
         lift_error = feet[..., 2] - (p["wall_height"] + p["foot_radius"] + p["clearance_margin"])
         lift_score = torch.exp(-.5 * (lift_error / p["lift_sigma"]).square())
-        lift_gate = selected * near * swing * ~contact
+        lift_gate = selected * near * ~contact * ~self.crossed
         self.values["hip"] = (hip_score * selected * near * forward[:, None]).sum(dim=1) / 2
         self.values["lift"] = (lift_score * lift_gate * torch.maximum(foot_forward, forward[:, None])).sum(dim=1) / 2
         self.values["clear"] = (new_crossing * eligible[:, None] * lane[:, None]).float().sum(dim=1) / env.step_dt
@@ -147,8 +137,7 @@ class WallContactState(ManagerTermBase):
                  wall_x, wall_height, wall_thickness, wall_length, foot_radius, clearance_margin,
                  contact_threshold, response_timeout, max_base_contact_time, base_margin, foot_margin,
                  lane_half_width, near_margin, target_speed, hip_outward_signs, hip_target, hip_sigma,
-                 lift_sigma, wheel_speed_sigma, collision_force_cap, command_name, cycle_time,
-                 stop_cycle_time, stop_duration, translation_threshold, yaw_threshold, phase_offset, stance_ratio):
+                 lift_sigma, wheel_speed_sigma, collision_force_cap):
         self.evaluate(env)
         return self.values["hip"]
 

@@ -7,9 +7,10 @@ from isaaclab.managers import RewardTermCfg as RewTerm, TerminationTermCfg as Do
 from isaaclab.utils import configclass
 
 import robot_lab.tasks.manager_based.locomotion.velocity.mdp as mdp
+from .commands import STOP_COMMAND_PARAMS
 from .flat_env_cfg import ATDogDogW1FlatEnvCfg, ATDogDogW1RewardsCfg
 from .rewards import (
-    PhaseContactReward, PhaseSwingClearance, standing_contact, lateral_velocity_error,
+    wheel_support, standing_contact, lateral_velocity_error,
     wheel_ground_slip, stationary_wheel_velocity, standing_joint_velocity,
     standing_posture, standing_base_velocity,
 )
@@ -64,8 +65,7 @@ def wall_configure_task_reward_values(cfg):
     rewards.wheel_vel_zero_cmd_l2.func = stationary_wheel_velocity
     rewards.wheel_vel_zero_cmd_l2.params = {
         "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.wheel_joint_names, preserve_order=True),
-        **{key: cfg.observations.policy.phase.params[key]
-           for key in ("command_name", "translation_threshold", "yaw_threshold")},
+        **STOP_COMMAND_PARAMS,
     }
     rewards.wheel_vel_variance.weight = 0.0  # 不强制四轮同速，转向需要差速
     rewards.wheel_vel_variance.params["asset_cfg"].joint_names = cfg.wheel_joint_names
@@ -96,60 +96,31 @@ def wall_configure_task_reward_values(cfg):
     rewards.track_lin_vel_xy_exp.weight = 20.0  # xy 线速度跟踪主奖励
     rewards.track_ang_vel_z_exp.weight = 10.0  # 偏航角速度跟踪奖励
 
-    # --- 步态：旧的腾空/足高项关闭，统一由相位目标驱动 ---
-    rewards.feet_air_time.weight = 0.0  # 由相位接触目标取代
+    # --- 轮端接触和落地奖励 ---
+    rewards.feet_air_time.weight = 0.0  # 抬腿由障碍专用奖励引导
     rewards.feet_air_time.params["threshold"] = 0.35
     rewards.feet_air_time.params["sensor_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_contact.weight = 3.0  # 相位匹配的支撑/摆动奖励，权重大以稳定步态
-    rewards.feet_contact.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_contact_without_cmd.weight = 4.0  # 零命令时鼓励四轮支撑
-    rewards.feet_contact_without_cmd.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_stumble.weight = 0.0  # 绊脚项关闭
     rewards.feet_stumble.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_slide.weight = 0.0  # 轮底滑移惩罚，按接触门控
     rewards.feet_slide.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_slide.params["asset_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_height.weight = -0.0  # 绝对足高项关闭
+    rewards.feet_height.weight = -0.0  # 关闭世界坐标绝对足高约束
     rewards.feet_height.params["target_height"] = 0.07
     rewards.feet_height.params["asset_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_height_body.weight = -0.0  # 相对机身足高项关闭
     rewards.feet_height_body.params["target_height"] = -0.29
     rewards.feet_height_body.params["asset_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_gait.weight = 0.0  # 原同步步态项关闭
+    rewards.feet_gait.weight = 0.0  # 越障时允许各轮独立抬落
     rewards.feet_gait.params["synced_feet_pair_names"] = (("FL_foot", "RR_foot"), ("FR_foot", "RL_foot"))
     rewards.feet_air_time_variance.weight = 0.0  # 腾空方差项关闭
     rewards.feet_air_time_variance.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.upward.weight = 10.0
 
-def wall_configure_dog_w1_phase_swing_reward(cfg):
-    """摆动相抬轮目标：轮心位置扣除实测轮半径；地形任务用高度扫描器取地面高度。"""
-    phase_params = cfg.observations.policy.phase.params
-    cfg.rewards.phase_swing_clearance = RewTerm(
-        func=PhaseSwingClearance,
-        weight=0.0,  # Wall 关闭地面摆动高度约束，由墙附近的间隙目标替代
-        params={
-            "asset_cfg": SceneEntityCfg(
-                "robot", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
-            ),
-            "command_name": phase_params["command_name"],
-            "cycle_time": phase_params["cycle_time"],
-            "stop_cycle_time": phase_params["stop_cycle_time"],
-            "stop_duration": phase_params["stop_duration"],
-            "translation_threshold": phase_params["translation_threshold"],
-            "yaw_threshold": phase_params["yaw_threshold"],
-            "phase_offset": 0.5,  # FL/RR 与 FR/RL 相差半周期
-            "stance_ratio": 0.55,  # 支撑相占比
-            "contact_smoothing": 0.07,  # 接触判定平滑窗口
-            "foot_radius": 0.0865,  # 实测轮半径
-            "swing_height": 0.11,  # 摆动相目标离地高度
-            "turn_height_bonus": 0.04,  # 原地转向时额外抬轮
-            "terrain_sensor_cfg": None,  # 地形任务用高度扫描器，平地不用
-        },
-    )
 
 def wall_configure_rewards(cfg):
-    """组装本任务奖励：相位目标 -> 权重 -> 接触/滑移，再追加任务专属项。"""
-    wall_configure_dog_w1_phase_swing_reward(cfg)
+    """组装本任务的接触、滑移和专用奖励。"""
     wall_configure_task_reward_values(cfg)
 
     cfg.rewards.lateral_velocity_error = RewTerm(
@@ -165,7 +136,7 @@ def wall_configure_rewards(cfg):
         "sensor_cfg": SceneEntityCfg(
             "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
         ),
-        "wheel_radius": cfg.rewards.phase_swing_clearance.params["foot_radius"],
+        "wheel_radius": 0.0865,
     }
 
     # Dog2-style standing recovery: penalize residual movement while allowing correction.
@@ -182,24 +153,18 @@ def wall_configure_rewards(cfg):
         params={"command_name": "base_velocity", "asset_cfg": SceneEntityCfg("robot")},
     )
 
-    swing_params = cfg.rewards.phase_swing_clearance.params
-    phase_params = dict(cfg.observations.policy.phase.params)
-    cfg.rewards.feet_contact.func = PhaseContactReward
-    cfg.rewards.feet_contact.params = {
-        **phase_params,
-        "sensor_cfg": SceneEntityCfg(
-            "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
-        ),
-        "centered": True,  # 每个轮子 +1/-1，避免四轮着地只得半分
-        "phase_offset": swing_params["phase_offset"],
-        "stance_ratio": swing_params["stance_ratio"],
-        "contact_smoothing": swing_params["contact_smoothing"],
-    }
+    cfg.rewards.feet_contact = RewTerm(
+        func=wheel_support,
+        weight=5.0,
+        params={
+            **STOP_COMMAND_PARAMS,
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=[cfg.foot_link_name]),
+            "support_wheels": 2,
+        },
+    )
     cfg.rewards.feet_contact_without_cmd.func = standing_contact
     cfg.rewards.feet_contact_without_cmd.params = {
-        "command_name": phase_params["command_name"],
-        "translation_threshold": phase_params["translation_threshold"],
-        "yaw_threshold": phase_params["yaw_threshold"],
+        **STOP_COMMAND_PARAMS,
         "sensor_cfg": SceneEntityCfg(
             "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
         ),
@@ -256,9 +221,6 @@ def wall_configure_rewards(cfg):
             "lift_sigma": 0.06,            # m
             "wheel_speed_sigma": 0.2,      # m/s
             "collision_force_cap": 50.0,   # N
-            **dict(cfg.observations.policy.phase.params),
-            "phase_offset": cfg.rewards.feet_contact.params["phase_offset"],
-            "stance_ratio": cfg.rewards.feet_contact.params["stance_ratio"],
         },
     )
     cfg.rewards.wall_response_lift = RewTerm(func=wall_motion_component, weight=3.0, params={"component": "lift"})

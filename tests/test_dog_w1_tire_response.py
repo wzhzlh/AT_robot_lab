@@ -52,15 +52,9 @@ torch = NS(as_tensor=tensor, float=float, bool=bool, long=np.int64,
            linalg=NS(vector_norm=lambda v, dim: tensor(np.linalg.norm(v, axis=dim))))
 
 
-class Clock:
-    def __init__(self, cfg, env): self.phase = tensor([.75])
-    def __call__(self, *a): pass
-    def reset(self, ids=None): self.phase[:] = 0
-
-
-ns = dict(torch=torch, math=math, quat_apply=quat_apply, DogW1Phase=Clock,
+ns = dict(torch=torch, math=math, quat_apply=quat_apply,
           ManagerTermBase=type('Base', (), {'__init__': lambda self, cfg, env: None}))
-for file, names in [('phase_observations.py', {'moving_command'}), ('rewards.py', {'phase_gait_targets'}),
+for file, names in [('commands.py', {'moving_command'}),
                     ('tires_traversal.py', {'tire_approach_mask', 'TireObstacleClimbReward', 'tire_rolling_progress', 'tire_standing_posture'})]:
     nodes = [n for n in ast.parse((PATH / file).read_text()).body
              if isinstance(n, ast.Assign) and file == 'tires_traversal.py'
@@ -77,8 +71,7 @@ class ResponseTest(unittest.TestCase):
         self.p = dict(asset_cfg=NS(name='robot', body_names=bodies, body_ids=[0, 1, 2, 3], preserve_order=True),
                       joint_cfg=NS(joint_names=[b + '_joint' for b in bodies], joint_ids=[0, 1, 2, 3], preserve_order=True),
                       sensor_cfg=NS(name='contact', body_names=bodies, body_ids=[0, 1, 2, 3], preserve_order=True),
-                      command_name='base_velocity', cycle_time=.5, stop_cycle_time=.5, stop_duration=.5,
-                      translation_threshold=.05, yaw_threshold=.05, stance_ratio=.55,
+                      command_name='base_velocity', translation_threshold=.05,
                       speed_reference=.2 / .0765, response_duration=.12, reward_budget=.025)
         pos = tensor([[[-.675, -.275, .2515], [3., 3., .1], [3., 3., .1], [3., 3., .1]]])
         self.data = NS(body_pos_w=pos, heading_w=tensor([0.]), root_pos_w=tensor([[0., 0., .3]]),
@@ -107,7 +100,7 @@ class ResponseTest(unittest.TestCase):
         self.assertLessEqual(total, .025 / 4 + 1.e-9)
         self.assertEqual(self.step(), 0)
         self.reward.reset()
-        self.reward.clock.phase[:] = .75
+        self.contact.current_contact_time[0, 0] = 0.
         self.assertGreater(self.step(), 0)
 
     def test_drive_requires_contact_progress_and_correct_direction(self):
@@ -122,24 +115,24 @@ class ResponseTest(unittest.TestCase):
         self.data.root_lin_vel_w[:] = 0
         self.assertEqual(self.step(lift_weight=0), 0)
 
-    def test_stance_excess_height_and_crossed_close_reward(self):
-        self.reward.clock.phase[:] = .2
+    def test_lift_requires_airborne_wheel_and_stops_after_tire_center(self):
         self.assertEqual(self.step(speed_weight=0), 0)
-        self.reward.clock.phase[:] = .75
+        self.contact.current_contact_time[0, 0] = 0.
         high = self.step(speed_weight=0)
         self.assertGreater(high, 0)
         self.data.body_pos_w[0, 0, 2] += .3
         self.assertLess(self.step(speed_weight=0), high * .01)
-        self.data.body_pos_w[0, 0, 0] = 1.0
-        self.assertEqual(self.step(), 0)
+        self.data.body_pos_w[0, 0, 2] -= .3
+        self.data.body_pos_w[0, 0, 0] = -.2  # Past this tire center at x=-.275.
+        self.assertEqual(self.step(speed_weight=0), 0)
 
     def test_rolling_requires_grounded_wheels_and_commanded_base_progress(self):
         self.data.root_lin_vel_b = tensor([[.2, 0., 0.]])
         params = {key: self.p[key] for key in (
-            'asset_cfg', 'joint_cfg', 'sensor_cfg', 'command_name', 'translation_threshold', 'yaw_threshold',
+            'asset_cfg', 'joint_cfg', 'sensor_cfg', 'command_name', 'translation_threshold',
         )}
         def score():
-            return float(ns['tire_rolling_progress'](self.env, **params, wheel_radius=.0765, slip_std=.3)[0])
+            return float(ns['tire_rolling_progress'](self.env, **params, yaw_threshold=.05, wheel_radius=.0765, slip_std=.3)[0])
 
         self.assertAlmostEqual(score(), 1.)
         self.data.root_lin_vel_b[:] = 0.
@@ -177,16 +170,12 @@ class ResponseTest(unittest.TestCase):
         self.command[0, 0] = .2
         self.assertEqual(penalty(), 0.)
 
-    def test_tire_lift_can_start_in_stance_if_wheel_has_left_ground(self):
-        self.reward.clock.phase[:] = .2
-        self.data.body_pos_w[0, 0, 2] = ns['TIRE_HEIGHT'] + .03 + .0765
-        self.assertEqual(self.step(speed_weight=0, phase_lift=False), 0.)
-        self.contact.current_contact_time[0, 0] = 0.
-        self.assertGreater(self.step(speed_weight=0, phase_lift=False), 0.)
-
     def test_timeout_cannot_be_rearmed_by_leaving_and_returning(self):
         self.p['reward_budget'] = 100.0  # Timeout, rather than budget, must close this window.
-        for _ in range(8): self.step(speed_weight=0)
+        self.contact.current_contact_time[0, 0] = 0.
+        self.assertGreater(self.step(speed_weight=0), 0.)
+        for _ in range(8):
+            self.step(speed_weight=0)
         self.assertEqual(self.step(), 0)
         self.data.body_pos_w[0, 0, 0] = -2.0
         self.step()
