@@ -4,14 +4,14 @@ import torch
 from isaaclab.managers import ManagerTermBase
 from isaaclab.utils.math import quat_apply
 
-from .phase_observations import DogW1Phase
+from .phase_observations import DogW1Phase, moving_command
 from .rewards import phase_gait_targets
 
 # Shared with the mesh generator: one group contains four flat annular tires.
 TIRE_OUTER_RADIUS = 0.275
-TIRE_INNER_RADIUS = 0.165
-TIRE_SPACING = 0.55
-TIRE_HEIGHT = 0.145
+TIRE_INNER_RADIUS = 0.215  # 中心孔直径 43 cm
+TIRE_SPACING = 2 * TIRE_OUTER_RADIUS  # 相邻轮胎外沿相接
+TIRE_HEIGHT = 0.155
 
 
 def tire_approach_mask(wheel_xy, tire_centers, command_xy, heading, approach_distance,
@@ -43,6 +43,65 @@ def tire_approach_mask(wheel_xy, tire_centers, command_xy, heading, approach_dis
     return hit if per_tire else (hit.sum(dim=-1) > 0)
 
 
+def tire_rolling_progress(env, asset_cfg, joint_cfg, sensor_cfg, command_name, wheel_radius,
+                          translation_threshold, yaw_threshold, slip_std):
+    """Reward commanded forward/backward motion supported by wheels rolling in that direction."""
+    data = env.scene[asset_cfg.name].data
+    command = env.command_manager.get_command(command_name)
+    longitudinal = command[:, 0]
+    direction_sign = torch.sign(longitudinal)
+    target_speed = longitudinal.abs().clamp_min(translation_threshold)
+    forward = torch.stack((torch.cos(data.heading_w), torch.sin(data.heading_w)), dim=-1)
+    axis = torch.zeros_like(data.body_pos_w[:, asset_cfg.body_ids])
+    axis[..., 2] = 1.0
+    axle = quat_apply(data.body_quat_w[:, asset_cfg.body_ids], axis)
+    rolling = wheel_radius * data.joint_vel[:, joint_cfg.joint_ids, None] * torch.stack(
+        (axle[..., 1], -axle[..., 0]), dim=-1,
+    )
+    rolling_forward = (rolling * forward[:, None, :]).sum(dim=-1) * direction_sign[:, None]
+    wheel_forward = (data.body_lin_vel_w[:, asset_cfg.body_ids, :2] * forward[:, None, :]).sum(dim=-1)
+    slip = rolling_forward - wheel_forward * direction_sign[:, None]
+    contact = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] > 0.
+    wheel_score = (rolling_forward / target_speed[:, None]).clamp(0., 1.)
+    wheel_score *= contact * torch.exp(-(slip / slip_std).square())
+    progress = (data.root_lin_vel_b[:, 0] * direction_sign / target_speed).clamp(0., 1.)
+    moving = moving_command(command, translation_threshold, yaw_threshold)
+    return wheel_score.mean(dim=1) * progress * moving * (longitudinal.abs() >= translation_threshold)
+
+
+def tire_standing_posture(env, asset_cfg, sensor_cfg, wheel_cfg, command_name,
+                          translation_threshold, yaw_threshold, support_tolerance, slow_max_speed=None,
+                          flat_half_extent=0.65, rolling_joint_velocity_weight=0.02):
+    """Favor nominal posture on level support, allowing different leg lengths on tires."""
+    data = env.scene[asset_cfg.name].data
+    contact = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] > 0.
+    height = data.body_pos_w[:, wheel_cfg.body_ids, 2]
+    high = torch.where(contact, height, torch.full_like(height, -float("inf"))).max(dim=1).values
+    low = torch.where(contact, height, torch.full_like(height, float("inf"))).min(dim=1).values
+    uneven = ((high - low) / support_tolerance).clamp(0., 1.)
+    # Keep a weak posture target during uneven support or when contacts are still being established.
+    posture_scale = torch.where(contact.all(dim=1), 1. - 0.8 * uneven, torch.full_like(uneven, 0.2))
+    error = data.joint_pos[:, asset_cfg.joint_ids] - data.default_joint_pos[:, asset_cfg.joint_ids]
+    command = env.command_manager.get_command(command_name)
+    idle = ~moving_command(command, translation_threshold, yaw_threshold)
+    posture_error = error.square().mean(dim=1)
+    penalty = posture_error * posture_scale * idle
+    if slow_max_speed is not None:
+        speed_x = command[:, 0].abs()
+        straight = (command[:, 1].abs() < translation_threshold) & (command[:, 2].abs() < yaw_threshold)
+        slow_roll = (speed_x >= translation_threshold) & (speed_x <= slow_max_speed) & straight
+        # Check the actual wheels and the base so the leg penalty releases before the tire edge.
+        origin_xy = env.scene.env_origins[:, :2]
+        base_inside = ((data.root_pos_w[:, :2] - origin_xy).abs() < flat_half_extent).all(dim=1)
+        wheel_xy = data.body_pos_w[:, wheel_cfg.body_ids, :2] - origin_xy[:, None, :]
+        wheels_inside = (wheel_xy.abs() < flat_half_extent).all(dim=-1).all(dim=-1)
+        leg_speed = data.joint_vel[:, asset_cfg.joint_ids].square().mean(dim=1).clamp(max=25.0)
+        roll_penalty = posture_error + rolling_joint_velocity_weight * leg_speed
+        # Keep the roll penalty weaker than the parking posture target.
+        penalty += 0.5 * roll_penalty * (slow_roll & base_inside & wheels_inside)
+    return penalty
+
+
 class TireTraversalTracker:
     def __init__(self, num_envs, num_groups, device):
         self.active = torch.full((num_envs,), -1, dtype=torch.long, device=device)
@@ -69,14 +128,12 @@ class TireTraversalTracker:
         old_forward = prior.gather(2, axis[:, None, None].expand(-1, centers.shape[1], 1)).squeeze(2) * sign[:, None]
         lateral = relative.gather(2, (1 - axis)[:, None, None].expand(-1, centers.shape[1], 1)).squeeze(2)
         old_lateral = prior.gather(2, (1 - axis)[:, None, None].expand(-1, centers.shape[1], 1)).squeeze(2)
-        entry = (old_forward < -half_extent) & (forward >= -half_extent) & (forward < half_extent)
+        # A shared boundary may round differently when measured from the two centers.
+        tolerance = 1.e-5
+        entry = (old_forward < -half_extent - tolerance) & (forward >= -half_extent - tolerance)
+        entry &= forward < half_extent - tolerance
         entry &= (lateral.abs() < half_extent) & (old_lateral.abs() < half_extent) & ~self.visited
-        entry &= (moving & self.initialized & ~failed & (self.active < 0))[:, None]
-        has_entry = entry.any(dim=1)
-        chosen = entry.float().argmax(dim=1)
-        self.active = torch.where(has_entry, chosen, self.active)
-        self.axis = torch.where(has_entry, axis, self.axis)
-        self.sign = torch.where(has_entry, sign, self.sign)
+        entry &= (moving & self.initialized & ~failed)[:, None]
         group = self.active.clamp_min(0)
         current = relative[ids, group]
         previous = prior[ids, group]
@@ -86,10 +143,16 @@ class TireTraversalTracker:
         command_forward = velocity_command.gather(1, self.axis[:, None]).squeeze(1) * self.sign
         active = self.active >= 0
         valid = moving & (command_forward >= min_speed) & ~failed & (side.abs() < half_extent)
-        success = active & valid & (before < half_extent) & (along >= half_extent)
+        success = active & valid & (before < half_extent - tolerance) & (along >= half_extent - tolerance)
         self.visited[ids, group] |= success
         cancel = active & (~valid | (along < -half_extent))
         self.active = torch.where(success | cancel, -1, self.active)
+        # Crossing out of one group can enter the next group in the same step.
+        has_entry = (self.active < 0) & entry.any(dim=1)
+        chosen = entry.float().argmax(dim=1)
+        self.active = torch.where(has_entry, chosen, self.active)
+        self.axis = torch.where(has_entry, axis, self.axis)
+        self.sign = torch.where(has_entry, sign, self.sign)
         self.previous.copy_(position)
         self.initialized[:] = True
         return success
@@ -152,7 +215,7 @@ class TireObstacleClimbReward(ManagerTermBase):
                  response_duration=0.8, reward_budget=0.4, speed_reference=22.0,
                  wheel_radius=0.0765, speed_weight=0.6, lift_weight=2.0,
                  lift_clearance=0.03, lift_std=0.05, progress_threshold=0.02,
-                 progress_reference=0.2, contact_threshold=1.0, slip_std=0.3):
+                 progress_reference=0.2, contact_threshold=1.0, slip_std=0.3, phase_lift=True, command_speed_target=False):
         self.clock(env, command_name, cycle_time, stop_cycle_time, stop_duration,
                    translation_threshold, yaw_threshold)
         terrain = env.scene.terrain
@@ -210,17 +273,23 @@ class TireObstacleClimbReward(ManagerTermBase):
         contact_data = env.scene.sensors[sensor_cfg.name].data
         contact = ((contact_data.current_contact_time[:, sensor_cfg.body_ids] > 0.0)
                    & (torch.linalg.vector_norm(contact_data.net_forces_w[:, sensor_cfg.body_ids], dim=-1) > contact_threshold))
-        speed_score = torch.exp(-((rolling_forward - wheel_radius * speed_reference)
-                                  / (wheel_radius * speed_reference)).square())
+        speed_target = wheel_radius * speed_reference
+        if command_speed_target:
+            speed_target = speed.clamp(translation_threshold, speed_target)[:, None]
+        speed_score = torch.exp(-((rolling_forward - speed_target) / speed_target).square())
         slip_score = torch.exp(-((rolling_forward - wheel_forward) / slip_std).square())
         drive = speed_score * slip_score * contact * (rolling_forward > 0.0) * progress_score
 
-        # Target the actual tire top; excessive height loses reward. Only the shared swing phase earns lift.
-        stance, envelope = phase_gait_targets(self.clock.phase, stance_ratio, 1.0, phase_offset, 0.0)
+        # Target the actual tire top; excessive height loses reward.
         bottom = positions[..., 2] - env.scene.env_origins[:, 2:3] - wheel_radius
         target = TIRE_HEIGHT + lift_clearance
         lift_score = torch.exp(-((bottom - target) / lift_std).square())
-        lift = lift_score * (~stance) * envelope
+        if phase_lift:
+            stance, envelope = phase_gait_targets(self.clock.phase, stance_ratio, 1.0, phase_offset, 0.0)
+            lift = lift_score * (~stance) * envelope
+        else:
+            # Lift only the wheel approaching this tire. Release after reaching its center.
+            lift = lift_score * (~contact) * (along <= 0.)
         raw = (speed_weight * drive + lift_weight * lift) * active
         # Budget is integrated per wheel before the mean and outer RewardTerm weight.
         duration = self.time_left.clamp(0.0, env.step_dt)

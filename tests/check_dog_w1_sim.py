@@ -51,7 +51,7 @@ def main():
         assert cfg.rewards.feet_air_time is None
         if terrain == "Flat":
             assert cfg.actions.joint_vel.class_type.__name__ == "DogW1WheelVelocityAction"
-            assert cfg.commands.base_velocity.class_type.__name__ == "DogW1VelocityCommand"
+            assert cfg.commands.base_velocity.class_type.__name__ == "DogW1FlatVelocityCommand"
             assert cfg.rewards.feet_slide.func.__name__ == "wheel_ground_slip"
             assert cfg.rewards.wheel_vel_zero_cmd_l2.func.__name__ == "stationary_wheel_velocity"
             assert cfg.rewards.feet_contact.params["centered"]

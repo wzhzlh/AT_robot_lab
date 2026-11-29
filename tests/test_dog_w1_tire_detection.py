@@ -27,7 +27,8 @@ class TireDetectionTest(unittest.TestCase):
 
     def test_hole_requires_reachable_material(self):
         self.assertFalse(self.hit((0., 0.), reach=.05))
-        self.assertTrue(self.hit((0., 0.), reach=.12))
+        self.assertFalse(self.hit((0., 0.), reach=.12))
+        self.assertTrue(self.hit((0., 0.), reach=.15))
 
     def test_behind_side_and_no_translation(self):
         self.assertFalse(self.hit((.30, 0.)))

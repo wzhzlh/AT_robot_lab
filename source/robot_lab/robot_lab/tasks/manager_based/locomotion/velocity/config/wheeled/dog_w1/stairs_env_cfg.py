@@ -38,7 +38,7 @@ DOG_STAIRS_TERRAIN_CFG = terrain_gen.TerrainGeneratorCfg(
     sub_terrains={
         "stairs": terrain_gen.MeshInvertedPyramidStairsTerrainCfg(
             proportion=1.0,
-            step_height_range=(0.09, 0.11),#(最初0.07-0.13)
+            step_height_range=(0.05, 0.6),#(最初0.07-0.13)
             step_width=0.30,
             platform_width=3.0,
             border_width=1.0,
@@ -46,7 +46,7 @@ DOG_STAIRS_TERRAIN_CFG = terrain_gen.TerrainGeneratorCfg(
         ),
         "stairs2": terrain_gen.MeshPyramidStairsTerrainCfg(
             proportion=1.0,
-            step_height_range=(0.09, 0.11),
+            step_height_range=(0.05, 0.6),
             step_width=0.30,
             platform_width=3.0,
             border_width=1.0,
@@ -137,7 +137,7 @@ def stairs_configure_task_reward_values(cfg):
     rewards.joint_torques_wheel_l2.params["asset_cfg"].joint_names = cfg.wheel_joint_names
     rewards.joint_vel_l2.weight = 0.0  # 腿速惩罚关闭，摆腿需要快速响应
     rewards.joint_vel_l2.params["asset_cfg"].joint_names = cfg.leg_joint_names
-    rewards.joint_vel_wheel_l2.weight = -0.005  # 轻微轮速惩罚，不阻碍速度跟踪
+    rewards.joint_vel_wheel_l2.weight = -0.001  # 轻微轮速惩罚，不阻碍速度跟踪
     rewards.joint_vel_wheel_l2.params["asset_cfg"].joint_names = cfg.wheel_joint_names
     rewards.joint_acc_l2.weight = -1.5e-5  # 腿加速度 L2，动作更平滑易部署
     rewards.joint_acc_l2.params["asset_cfg"].joint_names = cfg.leg_joint_names
@@ -230,7 +230,7 @@ def stairs_configure_dog_w1_phase_swing_reward(cfg):
             "stance_ratio": 0.55,  # 支撑相占比
             "contact_smoothing": 0.07,  # 接触判定平滑窗口
             "foot_radius": 0.0765,  # 实测轮半径
-            "swing_height": 0.10,  # 摆动相目标离地高度
+            "swing_height": 0.165,  # 摆动相目标离地高度
             "turn_height_bonus": 0.03,  # 原地转向时额外抬轮
             "terrain_sensor_cfg": SceneEntityCfg("height_scanner_base"),  # 地形任务用高度扫描器，平地不用
         },

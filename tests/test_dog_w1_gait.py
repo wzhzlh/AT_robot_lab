@@ -58,7 +58,7 @@ except ImportError:
         zeros=lambda *shape, device=None, dtype=None: np.zeros(shape, dtype=dtype).view(Tensor),
         full=lambda shape, value, device=None, dtype=None: np.full(shape, value, dtype=dtype).view(Tensor),
         ones_like=lambda value, dtype=None: np.ones_like(value, dtype=dtype),
-        zeros_like=np.zeros_like, maximum=np.maximum, where=np.where, isfinite=np.isfinite,
+        zeros_like=np.zeros_like, maximum=np.maximum, where=lambda condition, a, b: np.where(condition, a, b).view(Tensor), isfinite=np.isfinite,
         stack=lambda values, dim: np.stack(values, axis=dim).view(Tensor), sin=np.sin, cos=np.cos, sigmoid=lambda value: (1.0 / (1.0 + np.exp(-value))),
         linalg=SimpleNamespace(vector_norm=lambda value, dim: np.linalg.norm(value, axis=dim).view(Tensor)),
     )
@@ -137,6 +137,28 @@ class DogW1GaitTest(unittest.TestCase):
         self.assertClose(clocks[2].phase, [.04, .04])
         with self.assertRaises(ValueError):
             clocks[0](self.env, **{**PARAMS, "cycle_time": .7})
+
+    def test_tires_phase_freezes_and_resumes_per_environment(self):
+        self.env.cfg = SimpleNamespace(phase_speed_hysteresis=(.12, .18))
+        first = self.ns["DogW1Phase"](None, self.env)
+        second = self.ns["DogW1Phase"](None, self.env)
+        for step, speeds, expected in (
+            (0, [.08, -.20], [0., .04]),
+            (1, [.15, -.15], [0., .08]),
+            (2, [.20, -.08], [.04, .08]),
+            (3, [.15, -.15], [.08, .08]),
+            (4, [0., -.20], [.08, .12]),
+        ):
+            self.env.common_step_counter = step
+            self.env.command[:, 0] = torch.tensor(speeds)
+            self.env.command[:, 2] = .4
+            self.assertClose(first(self.env, **PARAMS), second(self.env, **PARAMS))
+            self.assertClose(first.phase, expected)
+        first.reset([1])
+        self.env.common_step_counter += 1
+        self.env.command[:, 0] = .15
+        second(self.env, **PARAMS)
+        self.assertClose(first.phase, [.08, 0.])
 
     def test_phase_targets_swap_diagonals_and_have_sine_clearance(self):
         phase = torch.tensor([.275, .775])
@@ -252,12 +274,34 @@ class DogW1GaitTest(unittest.TestCase):
         data.root_ang_vel_b = torch.tensor([[0., .3, 0.], [0., .3, 0.]])
         self.asset.joint_ids = [0, 1, 2, 3]
         self.env.command[:] = 0.
-        for name, expected in (("standing_posture", .04), ("standing_joint_velocity", .25),
+        for name, expected in (("standing_posture", .04), ("zero_command_standing_joint", .04),
+                               ("standing_joint_velocity", .25),
                                ("standing_base_velocity", .13)):
             self.assertClose(self.ns[name](self.env, "base_velocity", self.asset), [expected]*2)
         self.env.command[:, 2] = .2
-        for name in ("standing_posture", "standing_joint_velocity", "standing_base_velocity"):
+        for name in ("standing_posture", "zero_command_standing_joint",
+                     "standing_joint_velocity", "standing_base_velocity"):
             self.assertClose(self.ns[name](self.env, "base_velocity", self.asset), [0., 0.])
+
+    def test_flat_straight_roll_keeps_support_and_penalizes_leg_motion(self):
+        data = self.env.scene["robot"].data
+        data.joint_vel = torch.tensor([[.5]*4, [.5]*4])
+        self.asset.joint_ids = [0, 1, 2, 3]
+        self.env.scene.sensors[self.sensor.name].data.current_contact_time[:] = 1.
+        contact = self.ns["PhaseContactReward"](SimpleNamespace(params={"sensor_cfg": self.sensor}), self.env)
+        lift = self.ns["PhaseSwingClearance"](SimpleNamespace(params={"asset_cfg": self.asset}), self.env)
+        contact.clock.phase[:] = .775
+        contact.clock._last_step[:] = self.env.common_step_counter
+        for turn in ([0., .4, 0.], [0., 0., .4]):
+            self.env.command[:] = [[-.4, 0., 0.], turn]
+            self.assertClose(contact(self.env, self.sensor, **PARAMS, stance_ratio=.55,
+                                     contact_smoothing=0., centered=True, lateral_gait_threshold=.05), [1., 0.])
+            result = lift(self.env, self.asset, **PARAMS, stance_ratio=.55, swing_height=.11,
+                          foot_radius=.08, lateral_gait_threshold=.05)
+            self.assertEqual(float(result[0]), 0.)
+            self.assertGreater(float(result[1]), 0.)
+            self.assertClose(self.ns["standing_joint_velocity"](
+                self.env, "base_velocity", self.asset, lateral_gait_threshold=.05), [.25, 0.])
 
     def test_invalid_terrain_rays_are_masked(self):
         terrain = SimpleNamespace(name="height_scanner_base")
@@ -313,8 +357,8 @@ class DogW1GaitTest(unittest.TestCase):
                 self.assertEqual(distance.params["stance_width"], .44)
                 self.assertEqual(distance.params["asset_cfg"].body_names, self.ns["FOOT_ORDER"])
                 self.assertTrue(distance.params["asset_cfg"].preserve_order)
-                self.assertEqual(rewards.standing_base_velocity.weight, -2.)
-                self.assertEqual(rewards.standing_posture.weight, -5.)
+                self.assertEqual(rewards.standing_base_velocity.weight, -4.)
+                self.assertEqual(rewards.standing_posture.weight, -15.)
 
                 self.assertEqual(rewards.feet_slide.params["wheel_radius"],
                                  rewards.phase_swing_clearance.params["foot_radius"])

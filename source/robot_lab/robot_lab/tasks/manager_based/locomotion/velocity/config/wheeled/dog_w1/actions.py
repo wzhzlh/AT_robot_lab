@@ -51,7 +51,7 @@ class DogW1WheelVelocityActionCfg(JointVelocityActionCfg):
     class_type = DogW1WheelVelocityAction
     command_name: str = "base_velocity"
     translation_threshold: float = 0.05
-    yaw_threshold: float = 0.05
+    yaw_threshold: float = 0.09
     brake_stiffness: float = 20.0
     brake_damping: float = 2.0
     brake_effort_limit: float = 15.0

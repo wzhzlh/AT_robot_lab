@@ -17,6 +17,9 @@ class T(np.ndarray):
     def abs(self): return np.abs(self)
     def sum(self, dim=None, **kw): return np.asarray(np.asarray(self).sum(axis=kw.pop('axis', dim), **kw)).view(T)
     def mean(self, dim=None, **kw): return np.asarray(np.asarray(self).mean(axis=kw.pop('axis', dim), **kw)).view(T)
+    def max(self, dim): return NS(values=tensor(np.asarray(self).max(axis=dim)))
+    def min(self, dim): return NS(values=tensor(np.asarray(self).min(axis=dim)))
+    def all(self, dim=None, **kw): return tensor(np.asarray(self).all(axis=kw.pop("axis", dim), **kw))
     def any(self, dim=None, **kw): return np.asarray(np.asarray(self).any(axis=kw.pop('axis', dim), **kw)).view(T)
     def argmin(self, dim=None, **kw): return np.asarray(np.asarray(self).argmin(axis=kw.pop('axis', dim), **kw)).view(T)
     def new_tensor(self, v): return tensor(v)
@@ -44,7 +47,7 @@ torch = NS(as_tensor=tensor, float=float, bool=bool, long=np.int64,
            arange=lambda n, **kw: tensor(np.arange(n), **kw),
            zeros_like=wrap(np.zeros_like), full_like=wrap(np.full_like),
            minimum=wrap(np.minimum), maximum=wrap(np.maximum), where=wrap(np.where),
-           cos=wrap(np.cos), sin=wrap(np.sin), exp=wrap(np.exp),
+           cos=wrap(np.cos), sin=wrap(np.sin), exp=wrap(np.exp), sign=wrap(np.sign),
            stack=lambda vs, dim: tensor(np.stack(vs, axis=dim)),
            linalg=NS(vector_norm=lambda v, dim: tensor(np.linalg.norm(v, axis=dim))))
 
@@ -57,8 +60,8 @@ class Clock:
 
 ns = dict(torch=torch, math=math, quat_apply=quat_apply, DogW1Phase=Clock,
           ManagerTermBase=type('Base', (), {'__init__': lambda self, cfg, env: None}))
-for file, names in [('rewards.py', {'phase_gait_targets'}),
-                    ('tires_traversal.py', {'tire_approach_mask', 'TireObstacleClimbReward'})]:
+for file, names in [('phase_observations.py', {'moving_command'}), ('rewards.py', {'phase_gait_targets'}),
+                    ('tires_traversal.py', {'tire_approach_mask', 'TireObstacleClimbReward', 'tire_rolling_progress', 'tire_standing_posture'})]:
     nodes = [n for n in ast.parse((PATH / file).read_text()).body
              if isinstance(n, ast.Assign) and file == 'tires_traversal.py'
              or isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names]
@@ -129,6 +132,57 @@ class ResponseTest(unittest.TestCase):
         self.assertLess(self.step(speed_weight=0), high * .01)
         self.data.body_pos_w[0, 0, 0] = 1.0
         self.assertEqual(self.step(), 0)
+
+    def test_rolling_requires_grounded_wheels_and_commanded_base_progress(self):
+        self.data.root_lin_vel_b = tensor([[.2, 0., 0.]])
+        params = {key: self.p[key] for key in (
+            'asset_cfg', 'joint_cfg', 'sensor_cfg', 'command_name', 'translation_threshold', 'yaw_threshold',
+        )}
+        def score():
+            return float(ns['tire_rolling_progress'](self.env, **params, wheel_radius=.0765, slip_std=.3)[0])
+
+        self.assertAlmostEqual(score(), 1.)
+        self.data.root_lin_vel_b[:] = 0.
+        self.assertEqual(score(), 0.)
+        self.data.root_lin_vel_b[0, 0] = .2
+        self.contact.current_contact_time[:] = 0.
+        self.assertEqual(score(), 0.)
+        self.contact.current_contact_time[:] = 1.
+        self.command[0, 0] = -.2
+        self.assertEqual(score(), 0.)
+        self.data.root_lin_vel_b *= -1.
+        self.data.body_lin_vel_w *= -1.
+        self.data.joint_vel *= -1.
+        self.assertAlmostEqual(score(), 1.)
+        self.command[:] = 0.
+        self.assertEqual(score(), 0.)
+
+    def test_standing_posture_yields_to_uneven_support_only_while_stopped(self):
+        self.command[:] = 0.
+        self.data.joint_pos = tensor([[.2] * 4])
+        self.data.default_joint_pos = tensor([[0.] * 4])
+        self.data.body_pos_w[..., 2] = .1
+        legs = NS(name='robot', joint_ids=[0, 1, 2, 3])
+        def penalty():
+            return float(ns['tire_standing_posture'](
+                self.env, legs, self.p['sensor_cfg'], self.p['asset_cfg'],
+                'base_velocity', .05, .05, .06,
+            )[0])
+
+        self.assertAlmostEqual(penalty(), .04)
+        self.data.body_pos_w[0, 0, 2] += .1
+        self.assertAlmostEqual(penalty(), .008)
+        self.contact.current_contact_time[:] = 0.
+        self.assertAlmostEqual(penalty(), .008)
+        self.command[0, 0] = .2
+        self.assertEqual(penalty(), 0.)
+
+    def test_tire_lift_can_start_in_stance_if_wheel_has_left_ground(self):
+        self.reward.clock.phase[:] = .2
+        self.data.body_pos_w[0, 0, 2] = ns['TIRE_HEIGHT'] + .03 + .0765
+        self.assertEqual(self.step(speed_weight=0, phase_lift=False), 0.)
+        self.contact.current_contact_time[0, 0] = 0.
+        self.assertGreater(self.step(speed_weight=0, phase_lift=False), 0.)
 
     def test_timeout_cannot_be_rearmed_by_leaving_and_returning(self):
         self.p['reward_budget'] = 100.0  # Timeout, rather than budget, must close this window.

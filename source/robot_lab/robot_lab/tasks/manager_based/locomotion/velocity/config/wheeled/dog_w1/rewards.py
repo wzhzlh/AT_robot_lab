@@ -33,6 +33,11 @@ def phase_gait_targets(phase, stance_ratio, swing_height, phase_offset=0.5, cont
     return stance, clearance
 
 
+def stepping_command(command, lateral_threshold, yaw_threshold):
+    """Request a leg gait for lateral translation or yaw."""
+    return (command[:, 1].abs() >= lateral_threshold) | (command[:, 2].abs() >= yaw_threshold)
+
+
 def standing_contact(env, command_name, sensor_cfg, translation_threshold=0.05, yaw_threshold=0.05):
     """Reward ongoing wheel support, not only the first frame of touchdown."""
     sensor = env.scene.sensors[sensor_cfg.name]
@@ -57,18 +62,25 @@ class PhaseContactReward(ManagerTermBase):
         self.clock.reset(env_ids)
 
     def __call__(self, env, sensor_cfg, command_name, cycle_time, stop_cycle_time, stop_duration,
-                 translation_threshold, yaw_threshold, stance_ratio, phase_offset=0.5, contact_smoothing=0.07, centered=False):
+                 translation_threshold, yaw_threshold, stance_ratio, phase_offset=0.5, contact_smoothing=0.07, centered=False,
+                 lateral_gait_threshold=None, reward_rolling_support=True):
         phase_features = self.clock(env, command_name, cycle_time, stop_cycle_time, stop_duration,
                                     translation_threshold, yaw_threshold)
         phase = self.clock.phase
         stance, _ = phase_gait_targets(phase, stance_ratio, 0.0, phase_offset, contact_smoothing)
+        command = env.command_manager.get_command(command_name)
+        if lateral_gait_threshold is not None:
+            stepping = stepping_command(command, lateral_gait_threshold, yaw_threshold)
+            stance = torch.where(stepping[:, None], stance, torch.ones_like(stance))
         contact = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] > 0.0
         match = 1.0 - (contact.float() - stance.float()).square().mean(dim=1)
         if centered:
             # Per wheel: +1 for correct support/swing, -1 for wrong state.
             # Four permanently grounded wheels no longer receive ~half the maximum.
             match = ((2.0 * contact.float() - 1.0) * (2.0 * stance.float() - 1.0)).mean(dim=1)
-        moving = moving_command(env.command_manager.get_command(command_name), translation_threshold, yaw_threshold)
+        moving = moving_command(command, translation_threshold, yaw_threshold)
+        if lateral_gait_threshold is not None and not reward_rolling_support:
+            moving = moving & stepping
         upright = (-env.scene["robot"].data.projected_gravity_b[:, 2]).clamp(0.0, 0.7) / 0.7
         self.debug_metrics = {"desired_contact": stance.detach(), "actual_contact": contact.detach(),
                               "phase": phase_features.detach()}
@@ -94,7 +106,7 @@ class PhaseSwingClearance(ManagerTermBase):
     def __call__(self, env, asset_cfg, command_name, cycle_time, stop_cycle_time, stop_duration,
                  translation_threshold, yaw_threshold, stance_ratio, swing_height, foot_radius,
                  phase_offset=0.5, contact_smoothing=0.07, turn_height_bonus=0.0, terrain_sensor_cfg=None,
-                 max_ground_clearance=None):
+                 max_ground_clearance=None, lateral_gait_threshold=None):
         self.clock(env, command_name, cycle_time, stop_cycle_time, stop_duration,
                    translation_threshold, yaw_threshold)
         command = env.command_manager.get_command(command_name)
@@ -126,10 +138,12 @@ class PhaseSwingClearance(ManagerTermBase):
         clearance = positions[..., 2] - terrain_height - foot_radius
         swing = (1.0 - stance.float()) * valid
         error = ((clearance - target).square() * swing).sum(dim=1) / swing.sum(dim=1).clamp_min(1)
-        moving = moving_command(env.command_manager.get_command(command_name), translation_threshold, yaw_threshold)
+        moving = moving_command(command, translation_threshold, yaw_threshold)
         self.debug_metrics = {"phase": self.clock.phase.detach(), "desired_contact": stance.detach(),
                               "target_clearance": target.detach(), "clearance": clearance.detach(),
                               "terrain_valid": valid.detach()}
+        if lateral_gait_threshold is not None:
+            moving = stepping_command(command, lateral_gait_threshold, yaw_threshold)
         return error * moving
 
 
@@ -177,7 +191,7 @@ def base_height_above_support_l2(
 ):
     """Track base height relative to the supporting wheels, not world Z.
 
-    The tire field has a 0.142 m tall annulus with a 0.33 m hole in the middle;
+    The tire field uses raised annuli with open centers;
     height_scanner_base only shoots 3x3 rays over a 0.1 m patch, so it can easily
     miss the tire and report ground height while the wheels stand on the tire.
     Using the lowest contacting wheel bottom as the support plane keeps the
@@ -201,18 +215,38 @@ def base_height_above_support_l2(
 
 
 
-def standing_joint_velocity(env, command_name, asset_cfg):
+def standing_joint_velocity(env, command_name, asset_cfg, lateral_gait_threshold=None, yaw_threshold=0.05):
     """Dog2-style standing motion penalty, with wheel joints selected separately."""
-    stationary = ~moving_command(env.command_manager.get_command(command_name))
+    command = env.command_manager.get_command(command_name)
+    steady_legs = ~moving_command(command) if lateral_gait_threshold is None else ~stepping_command(
+        command, lateral_gait_threshold, yaw_threshold,
+    )
     velocity = env.scene[asset_cfg.name].data.joint_vel[:, asset_cfg.joint_ids]
-    return velocity.square().mean(dim=1).clamp(max=25.0) * stationary
+    return velocity.square().mean(dim=1).clamp(max=25.0) * steady_legs
 
 
-def standing_posture(env, command_name, asset_cfg):
+def standing_posture(env, command_name, asset_cfg, lateral_gait_threshold=None, yaw_threshold=0.05):
     """Quadratic nominal leg posture, rather than a strong global L1 constraint."""
     data = env.scene[asset_cfg.name].data
     error = data.joint_pos[:, asset_cfg.joint_ids] - data.default_joint_pos[:, asset_cfg.joint_ids]
-    return error.square().mean(dim=1) * ~moving_command(env.command_manager.get_command(command_name))
+    command = env.command_manager.get_command(command_name)
+    steady_legs = ~moving_command(command) if lateral_gait_threshold is None else ~stepping_command(
+        command, lateral_gait_threshold, yaw_threshold,
+    )
+    return error.square().mean(dim=1) * steady_legs
+
+
+def zero_command_standing_joint(env, command_name, asset_cfg, translation_threshold=0.05, yaw_threshold=0.05):
+    """Zero-command only: pull the joints back to the standing joint state.
+
+    ``standing_posture`` also holds the pose while rolling straight; this term is
+    gated on a strict zero command so a stopped robot recovers its nominal stand
+    instead of freezing in whatever pose a disturbance left it in.
+    """
+    data = env.scene[asset_cfg.name].data
+    error = data.joint_pos[:, asset_cfg.joint_ids] - data.default_joint_pos[:, asset_cfg.joint_ids]
+    idle = ~moving_command(env.command_manager.get_command(command_name), translation_threshold, yaw_threshold)
+    return error.square().mean(dim=1) * idle
 
 
 def standing_base_velocity(env, command_name, asset_cfg):

@@ -20,9 +20,9 @@ from robot_lab.tasks.manager_based.locomotion.velocity.velocity_env_cfg import (
 # Pre-defined configs
 ##
 from robot_lab.assets.atdog import AT_DOG_W1_CFG  # isort: skip
-from .rewards import standing_joint_velocity, standing_posture, standing_base_velocity
+from .rewards import standing_joint_velocity, standing_posture, standing_base_velocity, zero_command_standing_joint
 from .actions import DogW1WheelVelocityActionCfg
-from .commands import DogW1VelocityCommand
+from .commands import DogW1FlatVelocityCommand, DogW1VelocityCommand
 from .phase_observations import DogW1Phase
 from .observations import dog_w1_joint_pos_scale, dog_w1_joint_vel_scale, joint_pos_rel_without_wheel
 from .rewards import PhaseContactReward, PhaseSwingClearance, standing_contact, lateral_velocity_error, wheel_ground_slip, stationary_wheel_velocity
@@ -103,13 +103,13 @@ def flat_configure_task_reward_values(cfg):
     rewards.body_lin_acc_l2.params["asset_cfg"].body_names = [cfg.base_link_name]
 
     # --- 能耗与平滑：腿关节保留摆动幅度，轮关节只做轻约束 ---
-    rewards.joint_torques_l2.weight = -1e-6  # 腿力矩成本，量级极小以免压制摆动
+    rewards.joint_torques_l2.weight = -2e-6  # 腿力矩成本，量级极小以免压制摆动
     rewards.joint_torques_l2.params["asset_cfg"].joint_names = cfg.leg_joint_names
-    rewards.joint_torques_wheel_l2.weight = -0.1  # 轮力矩成本，避免空转烧电机
+    rewards.joint_torques_wheel_l2.weight = -0.35  # 保留轮力矩惩罚，减轻对正常滚行驱动的限制
     rewards.joint_torques_wheel_l2.params["asset_cfg"].joint_names = cfg.wheel_joint_names
     rewards.joint_vel_l2.weight = 0.0  # 腿速惩罚关闭，摆腿需要快速响应
     rewards.joint_vel_l2.params["asset_cfg"].joint_names = cfg.leg_joint_names
-    rewards.joint_vel_wheel_l2.weight = -0.005  # 轻微轮速惩罚，不阻碍速度跟踪
+    rewards.joint_vel_wheel_l2.weight = -0.001 # 轻微轮速惩罚，不阻碍速度跟踪
     rewards.joint_vel_wheel_l2.params["asset_cfg"].joint_names = cfg.wheel_joint_names
     rewards.joint_acc_l2.weight = -1.5e-5  # 腿加速度 L2，动作更平滑易部署
     rewards.joint_acc_l2.params["asset_cfg"].joint_names = cfg.leg_joint_names
@@ -119,7 +119,7 @@ def flat_configure_task_reward_values(cfg):
     rewards.joint_pos_limits.params["asset_cfg"].joint_names = cfg.leg_joint_names
     rewards.joint_vel_limits.weight = -4.0  # 轮速超限惩罚
     rewards.joint_vel_limits.params["asset_cfg"].joint_names = cfg.wheel_joint_names
-    rewards.joint_power.weight = -1e-6  # 机械功率成本，控制发热
+    rewards.joint_power.weight = -2e-6  # 机械功率成本，控制发热
     rewards.joint_power.params["asset_cfg"].joint_names = cfg.leg_joint_names
 
     # --- 站立与姿态正则 ---
@@ -130,14 +130,14 @@ def flat_configure_task_reward_values(cfg):
     rewards.wheel_vel_penalty.weight = 0.0  # 通用轮速惩罚关闭，交给零命令专用项
     rewards.wheel_vel_penalty.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.wheel_vel_penalty.params["asset_cfg"].joint_names = cfg.wheel_joint_names
-    rewards.wheel_vel_zero_cmd_l2.weight = -20.0  # 零命令时惩罚轮速，配合 parking brake 站稳
+    rewards.wheel_vel_zero_cmd_l2.weight = -30.0  # 零命令时惩罚轮速，配合 parking brake 站稳
     rewards.wheel_vel_zero_cmd_l2.func = stationary_wheel_velocity
     rewards.wheel_vel_zero_cmd_l2.params = {
         "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.wheel_joint_names, preserve_order=True),
         **{key: cfg.observations.policy.phase.params[key]
            for key in ("command_name", "translation_threshold", "yaw_threshold")},
     }
-    rewards.wheel_vel_variance.weight = 0.0  # 不强制四轮同速，转向需要差速
+    rewards.wheel_vel_variance.weight = -10.0  # 不强制四轮同速，转向需要差速
     rewards.wheel_vel_variance.params["asset_cfg"].joint_names = cfg.wheel_joint_names
     rewards.joint_mirror.weight = 0.0  # 不强制镜像，允许侧向步态
     rewards.joint_mirror.params["mirror_joints"] = [
@@ -163,8 +163,8 @@ def flat_configure_task_reward_values(cfg):
     rewards.contact_forces.params["sensor_cfg"].body_names = [cfg.foot_link_name]
 
     # --- 速度跟踪：主任务奖励，权重最高 ---
-    rewards.track_lin_vel_xy_exp.weight = 80.0  # xy 线速度跟踪主奖励
-    rewards.track_ang_vel_z_exp.weight = 75.0  # 偏航角速度跟踪奖励
+    rewards.track_lin_vel_xy_exp.weight = 70.0  # xy 线速度跟踪主奖励
+    rewards.track_ang_vel_z_exp.weight = 60.0  # 保留转向跟踪，给横移更多训练权重
 
     # --- 步态：旧的腾空/足高项关闭，统一由相位目标驱动 ---
     rewards.feet_air_time.weight = 0.0  # 由相位接触目标取代
@@ -172,7 +172,7 @@ def flat_configure_task_reward_values(cfg):
     rewards.feet_air_time.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_contact.weight = 15.0  # 相位匹配的支撑/摆动奖励，权重大以稳定步态
     rewards.feet_contact.params["sensor_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_contact_without_cmd.weight = 4.0  # 零命令时鼓励四轮支撑
+    rewards.feet_contact_without_cmd.weight = 10.0  # 零命令时鼓励四轮支撑
     rewards.feet_contact_without_cmd.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_stumble.weight = 0.0  # 绊脚项关闭
     rewards.feet_stumble.params["sensor_cfg"].body_names = [cfg.foot_link_name]
@@ -197,7 +197,7 @@ def flat_configure_dog_w1_phase_swing_reward(cfg):
     phase_params = cfg.observations.policy.phase.params
     cfg.rewards.phase_swing_clearance = RewTerm(
         func=PhaseSwingClearance,
-        weight=-2500.0,  # 摆动相高度误差惩罚，权重大保证抬轮干净
+        weight=-10.0,  # 摆动相高度误差惩罚，权重大保证抬轮干净
         params={
             "asset_cfg": SceneEntityCfg(
                 "robot", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
@@ -209,6 +209,7 @@ def flat_configure_dog_w1_phase_swing_reward(cfg):
             "translation_threshold": phase_params["translation_threshold"],
             "yaw_threshold": phase_params["yaw_threshold"],
             "phase_offset": 0.5,  # FL/RR 与 FR/RL 相差半周期
+            "lateral_gait_threshold": 0.05,  # 横移达到 0.05 m/s 才抬腿，转向沿用相位的偏航阈值
             "stance_ratio": 0.55,  # 支撑相占比
             "contact_smoothing": 0.07,  # 接触判定平滑窗口
             "foot_radius": 0.0865,  # 实测轮半径
@@ -225,7 +226,7 @@ def flat_configure_rewards(cfg):
     flat_configure_task_reward_values(cfg)
 
     cfg.rewards.lateral_velocity_error = RewTerm(
-        func=lateral_velocity_error, weight=-20.0,  # 密集横向误差，避免指数奖励在大误差处梯度消失
+        func=lateral_velocity_error, weight=-65.0,  # 横移偏差越大扣分越多，帮助策略学会跟随左右指令
         params={"command_name": "base_velocity", "asset_cfg": SceneEntityCfg("robot")},
     )
     # 平面轮底切向滑移：只有轮子真的接触地面时才计入。
@@ -240,22 +241,37 @@ def flat_configure_rewards(cfg):
         "wheel_radius": cfg.rewards.phase_swing_clearance.params["foot_radius"],
     }
 
-    # Dog2-style standing recovery: penalize residual movement while allowing correction.
+    swing_params = cfg.rewards.phase_swing_clearance.params
+    phase_params = dict(cfg.observations.policy.phase.params)
+    steady_leg_params = {
+        "command_name": phase_params["command_name"],
+        "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.leg_joint_names),
+        "lateral_gait_threshold": swing_params["lateral_gait_threshold"],
+        "yaw_threshold": phase_params["yaw_threshold"],
+    }
+    # 停车和纯前后滚动时稳住腿，横移和转向时允许摆腿。
     cfg.rewards.standing_joint_motion = RewTerm(
-        func=standing_joint_velocity, weight=-0.5,
-        params={"command_name": "base_velocity", "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.leg_joint_names)},
+        func=standing_joint_velocity, weight=-1.5, params=dict(steady_leg_params),
     )
     cfg.rewards.standing_posture = RewTerm(
-        func=standing_posture, weight=-5.0,
-        params={"command_name": "base_velocity", "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.leg_joint_names)},
+        func=standing_posture, weight=-15.0, params=dict(steady_leg_params),
+    )
+    # 严格零指令（前后/横移/偏航都在阈值内）时，额外把腿关节拉回站立关节角，
+    # 保证停车后能恢复标称站姿，而不是停在受扰后的任意姿态。
+    cfg.rewards.zero_cmd_standing_joint = RewTerm(
+        func=zero_command_standing_joint, weight=-12.0,
+        params={
+            "command_name": phase_params["command_name"],
+            "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.leg_joint_names),
+            "translation_threshold": phase_params["translation_threshold"],
+            "yaw_threshold": phase_params["yaw_threshold"],
+        },
     )
     cfg.rewards.standing_base_velocity = RewTerm(
-        func=standing_base_velocity, weight=-2.0,
+        func=standing_base_velocity, weight=-4.0,  # 停车后减小机身漂移和晃动
         params={"command_name": "base_velocity", "asset_cfg": SceneEntityCfg("robot")},
     )
 
-    swing_params = cfg.rewards.phase_swing_clearance.params
-    phase_params = dict(cfg.observations.policy.phase.params)
     cfg.rewards.feet_contact.func = PhaseContactReward
     cfg.rewards.feet_contact.params = {
         **phase_params,
@@ -264,6 +280,7 @@ def flat_configure_rewards(cfg):
         ),
         "centered": True,  # 每个轮子 +1/-1，避免四轮着地只得半分
         "phase_offset": swing_params["phase_offset"],
+        "lateral_gait_threshold": swing_params["lateral_gait_threshold"],
         "stance_ratio": swing_params["stance_ratio"],
         "contact_smoothing": swing_params["contact_smoothing"],
     }
@@ -432,6 +449,7 @@ class ATDogDogW1FlatEnvCfg(LocomotionVelocityRoughEnvCfg):
 
         # If the weight of rewards is 0, set rewards to None
         if self.__class__.__name__ == "ATDogDogW1FlatEnvCfg":
+            self.commands.base_velocity.class_type = DogW1FlatVelocityCommand
             self.disable_zero_weight_rewards()
 
         # ------------------------------Terminations------------------------------

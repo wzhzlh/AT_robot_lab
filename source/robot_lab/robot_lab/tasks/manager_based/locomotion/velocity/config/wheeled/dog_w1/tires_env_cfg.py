@@ -22,19 +22,20 @@ from robot_lab.tasks.manager_based.locomotion.velocity.velocity_env_cfg import (
 )
 
 from .actions import DogW1WheelVelocityActionCfg
-from .commands import DogW1VelocityCommand
+from .commands import DogW1TiresVelocityCommand
 from .observations import dog_w1_joint_pos_scale, dog_w1_joint_vel_scale, joint_pos_rel_without_wheel
 from .phase_observations import DogW1Phase
 from .rewards import PhaseContactReward, PhaseSwingClearance, standing_contact, lateral_velocity_error, wheel_ground_slip, stationary_wheel_velocity, base_height_above_support_l2
+from .rewards import standing_joint_velocity, standing_base_velocity
 from .tires_traversal import (
-    TireObstacleClimbReward, TireTraversalReward, TIRE_OUTER_RADIUS, TIRE_INNER_RADIUS, TIRE_SPACING, TIRE_HEIGHT,
+    tire_rolling_progress, tire_standing_posture, TireObstacleClimbReward, TireTraversalReward, TIRE_OUTER_RADIUS, TIRE_INNER_RADIUS, TIRE_SPACING, TIRE_HEIGHT,
 )
 
 
 def tire_array_terrain(
     difficulty: float, cfg: MeshPlaneTerrainCfg
 ) -> tuple[list[trimesh.Trimesh], np.ndarray]:
-    """Create a dense field of randomly offset 2 by 2 flat annular tire arrays."""
+    """Create a dense field of edge-touching 2 by 2 flat annular tire arrays."""
     meshes, origin = mesh_terrains.flat_terrain(difficulty, cfg)
     outer_radius = TIRE_OUTER_RADIUS
     inner_radius = TIRE_INNER_RADIUS
@@ -74,19 +75,15 @@ def tire_array_terrain(
 
     tile_center_x, tile_center_y = origin[:2]
     rng = np.random.default_rng(np.random.randint(0, 2**32, dtype=np.uint32))
-    grid_spacing = 1.18
+    grid_spacing = 2 * TIRE_SPACING  # 组与组之间的轮胎也贴着摆放
     grid_offsets = (np.arange(6) - 2.5) * grid_spacing
     array_centers = []
     for offset_x in grid_offsets:
         for offset_y in grid_offsets:
+            # 中心留出约 2.2 m 宽的空地，供机器人起步。
             if abs(offset_x) < 1.0 and abs(offset_y) < 1.0:
                 continue
-            array_centers.append(
-                (
-                    tile_center_x + offset_x + rng.uniform(-0.02, 0.02),
-                    tile_center_y + offset_y + rng.uniform(-0.02, 0.02),
-                )
-            )
+            array_centers.append((tile_center_x + offset_x, tile_center_y + offset_y))
     rng.shuffle(array_centers)
     cfg.group_centers = [(x - tile_center_x, y - tile_center_y) for x, y in array_centers]
 
@@ -218,7 +215,7 @@ def tires_configure_task_reward_values(cfg):
     rewards.flat_orientation_l2.weight = -100.0  # 机身偏离水平越强，惩罚越大（防止前低后高）
     # 爬轮胎时 base 的世界高度会上升：改为相对"支撑轮底部"跟踪，
     # 不再依赖 3x3 射线(0.1m 采样窗)去猜地面高度——轮胎中间是空洞，射线很容易打到地面。
-    rewards.base_height_l2.weight = -1050.0  # 强高度跟踪，目标仍是离支撑面 0.37m
+    rewards.base_height_l2.weight = -650.0  # 强高度跟踪，目标仍是离支撑面 0.37m
     rewards.base_height_l2.func = base_height_above_support_l2
     rewards.base_height_l2.params["target_height"] = 0.370
     rewards.base_height_l2.params["asset_cfg"].body_names = [cfg.base_link_name]
@@ -240,7 +237,7 @@ def tires_configure_task_reward_values(cfg):
     rewards.joint_torques_wheel_l2.params["asset_cfg"].joint_names = cfg.wheel_joint_names
     rewards.joint_vel_l2.weight = 0.0  # 腿速惩罚关闭，摆腿需要快速响应
     rewards.joint_vel_l2.params["asset_cfg"].joint_names = cfg.leg_joint_names
-    rewards.joint_vel_wheel_l2.weight = -0.005  # 轻微轮速惩罚，不阻碍速度跟踪
+    rewards.joint_vel_wheel_l2.weight = -0.002  # 轻微轮速惩罚，不阻碍速度跟踪
     rewards.joint_vel_wheel_l2.params["asset_cfg"].joint_names = cfg.wheel_joint_names
     rewards.joint_acc_l2.weight = -1.5e-5  # 腿加速度 L2，动作更平滑易部署
     rewards.joint_acc_l2.params["asset_cfg"].joint_names = cfg.leg_joint_names
@@ -254,14 +251,14 @@ def tires_configure_task_reward_values(cfg):
     rewards.joint_power.params["asset_cfg"].joint_names = cfg.leg_joint_names
 
     # --- 站立与姿态正则 ---
-    rewards.stand_still.weight = -10.0  # 零命令时惩罚腿部无谓动作
+    rewards.stand_still.weight = 0.0  # 停车站姿交给按支撑面调整的奖励
     rewards.stand_still.params["asset_cfg"].joint_names = cfg.leg_joint_names
     rewards.joint_pos_penalty.weight = -30.0  # 强约束关节回到默认姿态附近
     rewards.joint_pos_penalty.params["asset_cfg"].joint_names = cfg.leg_joint_names
     rewards.wheel_vel_penalty.weight = 0.0  # 通用轮速惩罚关闭，交给零命令专用项
     rewards.wheel_vel_penalty.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.wheel_vel_penalty.params["asset_cfg"].joint_names = cfg.wheel_joint_names
-    rewards.wheel_vel_zero_cmd_l2.weight = -10.0  # 零命令时惩罚轮速，配合 parking brake 站稳
+    rewards.wheel_vel_zero_cmd_l2.weight = -20.0  # 零命令时惩罚轮速，配合 parking brake 站稳
     rewards.wheel_vel_zero_cmd_l2.func = stationary_wheel_velocity
     rewards.wheel_vel_zero_cmd_l2.params = {
         "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.wheel_joint_names, preserve_order=True),
@@ -278,7 +275,7 @@ def tires_configure_task_reward_values(cfg):
 
     # --- 动作平滑与接触安全 ---
     rewards.action_rate_l2.weight = -1.0  # 抑制相邻动作突变，降低部署抖动
-    rewards.undesired_contacts.weight = -105.0  # 非足端接触强惩罚
+    rewards.undesired_contacts.weight = -125.0  # 非足端接触强惩罚
     rewards.undesired_contacts.params["sensor_cfg"].body_names = [f"^(?!.*{cfg.foot_link_name}).*"]
     rewards.contact_forces.weight = -1.5e-5  # 足端落地冲击惩罚
     rewards.contact_forces.params["sensor_cfg"].body_names = [cfg.foot_link_name]
@@ -291,9 +288,9 @@ def tires_configure_task_reward_values(cfg):
     rewards.feet_air_time.weight = 0.0  # 由相位接触目标取代
     rewards.feet_air_time.params["threshold"] = 0.35
     rewards.feet_air_time.params["sensor_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_contact.weight = 15.0  # 相位匹配的支撑/摆动奖励，权重大以稳定步态
+    rewards.feet_contact.weight = 10.0  # 相位匹配的支撑/摆动奖励，权重大以稳定步态
     rewards.feet_contact.params["sensor_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_contact_without_cmd.weight = 4.0  # 零命令时鼓励四轮支撑
+    rewards.feet_contact_without_cmd.weight = 10.0  # 零命令时鼓励四轮支撑
     rewards.feet_contact_without_cmd.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_stumble.weight = 0.0  # 绊脚项关闭
     rewards.feet_stumble.params["sensor_cfg"].body_names = [cfg.foot_link_name]
@@ -306,7 +303,7 @@ def tires_configure_task_reward_values(cfg):
     rewards.feet_height_body.weight = -0.0  # 相对机身足高项关闭
     rewards.feet_height_body.params["target_height"] = -0.29
     rewards.feet_height_body.params["asset_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_gait.weight = 0.0  # 原同步步态项关闭
+    rewards.feet_gait.weight = 25.0  # 原同步步态项关闭
     rewards.feet_gait.params["synced_feet_pair_names"] = (("FL_foot", "RR_foot"), ("FR_foot", "RL_foot"))
     rewards.feet_air_time_variance.weight = 0.0  # 腾空方差项关闭
     rewards.feet_air_time_variance.params["sensor_cfg"].body_names = [cfg.foot_link_name]
@@ -315,13 +312,12 @@ def tires_configure_task_reward_values(cfg):
     # --- 轮胎穿越任务专属权重：地形需要更宽松的姿态与更平滑的动作 ---
     rewards.applied_torque_limits.weight = -0.001  # 限制实际输出力矩，保护轮胎与电机
     rewards.applied_torque_limits.params["asset_cfg"].joint_names = cfg.joint_names
-    rewards.stand_still.weight = -4.0  # 轮胎上允许轻微姿态调整，站立约束比 flat 放宽
     rewards.joint_pos_penalty.weight = -1.0  # 关节偏离默认姿态约束放宽，便于越障
     rewards.action_smoothness_2_l2.weight = -0.3  # 二阶动作平滑，减少轮胎上的冲击
     # stance_width 是左右轮心的全距，函数内部会 /2 得到每侧目标 ±stance_width/2。
     # dog_w1 轮心 nominal y≈±0.22，所以应写 0.44；写成 0.22 等于奖励把腿收窄一半。
     # side_sign 按 FL,FR,RL,RR 的奇偶分配 +Y/-Y，必须 preserve_order 才能保证顺序。
-    rewards.feet_distance_y_exp.weight = 300.0  # 鼓励足够站宽，避免轮胎之间翻倒
+    rewards.feet_distance_y_exp.weight = 25.0  # 鼓励足够站宽，避免轮胎之间翻倒
     rewards.feet_distance_y_exp.params = {
         "stance_width": 0.48,  # 全距 0.48 = 每侧 ±0.24，与 dog_w1 nominal 轮距一致
         "std": 0.18,  # 与 flat 一致；0.22 太宽会让窄站姿也拿到高分
@@ -336,7 +332,7 @@ def tires_configure_dog_w1_phase_swing_reward(cfg):
     phase_params = cfg.observations.policy.phase.params
     cfg.rewards.phase_swing_clearance = RewTerm(
         func=PhaseSwingClearance,
-        weight=-8000.0,  # 摆动相高度误差惩罚，权重大保证抬轮干净
+        weight=-0.0,  # 横移和转向时跟踪抬轮高度
         params={
             "asset_cfg": SceneEntityCfg(
                 "robot", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
@@ -351,8 +347,9 @@ def tires_configure_dog_w1_phase_swing_reward(cfg):
             "stance_ratio": 0.55,  # 支撑相占比
             "contact_smoothing": 0.07,  # 接触判定平滑窗口
             "foot_radius": 0.0765,  # 实测轮半径
-            "swing_height": 0.185,  # 摆动相目标离地高度
-            "turn_height_bonus": 0.020,  # 原地转向时额外抬轮
+            "lateral_gait_threshold": 0.05,  # 纯前后指令靠轮滚动
+            "swing_height": 0.085,  # 摆动相目标离地高度
+            "turn_height_bonus": 0.015,  # 原地转向时额外抬轮
             "terrain_sensor_cfg": SceneEntityCfg("height_scanner_base"),  # 地形任务用高度扫描器，平地不用
         },
     )
@@ -387,6 +384,8 @@ def tires_configure_rewards(cfg):
         "sensor_cfg": SceneEntityCfg(
             "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
         ),
+        "lateral_gait_threshold": swing_params["lateral_gait_threshold"],
+        "reward_rolling_support": False,  # 纯前后由滚动奖励引导，轮胎边缘允许单轮离地
         "centered": True,  # 每个轮子 +1/-1，避免四轮着地只得半分
         "phase_offset": swing_params["phase_offset"],
         "stance_ratio": swing_params["stance_ratio"],
@@ -405,14 +404,14 @@ def tires_configure_rewards(cfg):
     # 轮胎穿越完成奖励：奖励持续前进穿过轮胎阵列，而不是原地站立。
     cfg.rewards.tire_traversal = RewTerm(
         func=TireTraversalReward,
-        weight=30.0,
-        params={"command_name": "base_velocity", "half_extent": 0.55, "min_speed": 0.2},
+        weight=50.0,
+        params={"command_name": "base_velocity", "half_extent": TIRE_SPACING / 2 + TIRE_OUTER_RADIUS, "min_speed": 0.2},
     )
 
     # 遇障响应：每轮每个轮胎每回合仅触发一次，有效期和累计奖励均受限。
     cfg.rewards.tire_obstacle_climb = RewTerm(
         func=TireObstacleClimbReward,
-        weight=15.0,
+        weight=100.0,
         params={
             "asset_cfg": SceneEntityCfg(
                 "robot", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
@@ -427,13 +426,15 @@ def tires_configure_rewards(cfg):
             "phase_offset": swing_params["phase_offset"],
             "stance_ratio": swing_params["stance_ratio"],
             "ahead_only": True,
-            "approach_distance": 0.12,  # 沿指令方向前探，与真实轮胎环相交
+            "approach_distance": 0.13,  # 沿指令方向前探，与真实轮胎环相交
             "response_duration": 0.8,  # 每轮每个轮胎触发后最多引导 0.8 秒
-            "reward_budget": 0.4,  # 单轮积分上限；乘 weight / 4 后最多 1.5 分/轮/轮胎
-            "speed_reference": 22.0,  # 有方向的目标轮速，超过目标同样扣减得分
+            "reward_budget": 0.4,  # 单轮积分上限；乘 weight / 4 后最多 2 分/轮/轮胎
+            "speed_reference": 20.0,  # 轮面速度奖励的目标上限对应的轮速，单位 rad/s
             "wheel_radius": 0.0765,
-            "speed_weight": 0.6,
-            "lift_weight": 2.0,
+            "speed_weight": 1.4,  # 遇障优先奖励有接触的滚动推进
+            "lift_weight": 0.7,  # 仅给接近轮胎的轮子额外抬腿引导
+            "phase_lift": True,  # 越障轮自行选择抬腿时机
+            "command_speed_target": True,  # 轮速目标随指令速度调整
             "lift_clearance": 0.03,  # 摆动相轮底目标 = 实际轮胎顶面 + 3 cm
             "lift_std": 0.05,  # 高度目标容差，过度抬高也降低得分
             "progress_threshold": 0.02,  # 机身实际速度、逐步位移均须超过该值 m/s
@@ -442,7 +443,36 @@ def tires_configure_rewards(cfg):
             "slip_std": 0.3,  # 轮面滚动速度与轮心推进速度的误差容差 m/s
         },
     )
-    # Keep the existing swing penalty consistent with obstacle lift guidance.
+    obstacle = cfg.rewards.tire_obstacle_climb.params
+    command_params = {k: phase_params[k] for k in ("command_name", "translation_threshold", "yaw_threshold")}
+    cfg.rewards.tire_rolling_progress = RewTerm(
+        func=tire_rolling_progress, weight=20.0,  # 有前后指令时，轮子接地、顺向滚动且机身推进才得分
+        params={
+            **command_params,
+            **{k: obstacle[k] for k in ("asset_cfg", "joint_cfg", "sensor_cfg", "wheel_radius", "slip_std")},
+        },
+    )
+    legs = SceneEntityCfg("robot", joint_names=cfg.leg_joint_names)
+    cfg.rewards.standing_posture = RewTerm(
+        func=tire_standing_posture, weight=-18.0,
+        params={
+            **command_params, "asset_cfg": legs, "sensor_cfg": obstacle["sensor_cfg"],
+            "wheel_cfg": obstacle["asset_cfg"], "support_tolerance": 0.06,  # 轮子接地高度差大时允许调整腿长
+            "slow_max_speed": DogW1TiresVelocityCommand.slow_forward_range[1],  # 慢速直行也稳住腿
+            "flat_half_extent": 0.65,  # 仅在中央平地起步区稳腿，接近轮胎前放开
+            "rolling_joint_velocity_weight": 0.02,  # 慢速直行时减少腿部乱动
+        },
+    )
+    cfg.rewards.standing_joint_motion = RewTerm(
+        func=standing_joint_velocity, weight=-2.0,
+        params={"command_name": phase_params["command_name"], "asset_cfg": legs},
+    )
+    cfg.rewards.standing_base_velocity = RewTerm(
+        func=standing_base_velocity, weight=-8.0,
+        params={"command_name": phase_params["command_name"], "asset_cfg": SceneEntityCfg("robot")},
+    )
+
+    # 横移、转向的普通抬腿目标也受轮胎顶面高度限制。
     cfg.rewards.phase_swing_clearance.params["max_ground_clearance"] = (
         TIRE_HEIGHT + cfg.rewards.tire_obstacle_climb.params["lift_clearance"]
     )
@@ -483,6 +513,7 @@ class ATDogDogW1RewardsCfg(RewardsCfg):
 class ATDogDogW1TiresEnvCfg(LocomotionVelocityRoughEnvCfg):
     # HIM teacher uses clean privileged observations and metadata-derived slices.
     him_clean_critic = True
+    phase_speed_hysteresis: tuple[float, float] = (0.5, 0.6)  # 低于前者冻结，高于后者恢复（m/s）
     actions: ATDogDogW1ActionsCfg = ATDogDogW1ActionsCfg()
     rewards: ATDogDogW1RewardsCfg = ATDogDogW1RewardsCfg()
 
@@ -515,7 +546,7 @@ class ATDogDogW1TiresEnvCfg(LocomotionVelocityRoughEnvCfg):
         # ------------------------------Observations------------------------------
         tires_configure_observations(self)
 
-        self.commands.base_velocity.class_type = DogW1VelocityCommand
+        self.commands.base_velocity.class_type = DogW1TiresVelocityCommand
         for key in ("command_name", "translation_threshold", "yaw_threshold"):
             setattr(self.actions.joint_vel, key, self.observations.policy.phase.params[key])
 
@@ -570,4 +601,5 @@ class ATDogDogW1TiresEnvCfg(LocomotionVelocityRoughEnvCfg):
         self.curriculum.terrain_levels = None
 
         # ------------------------------Commands------------------------------
+        self.commands.base_velocity.rel_standing_envs = 0.2
         # 保持默认速度命令范围，不额外缩放。
