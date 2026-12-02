@@ -17,6 +17,7 @@ class T(np.ndarray):
     def abs(self): return np.abs(self)
     def sum(self, dim=None, **kw): return np.asarray(np.asarray(self).sum(axis=kw.pop('axis', dim), **kw)).view(T)
     def mean(self, dim=None, **kw): return np.asarray(np.asarray(self).mean(axis=kw.pop('axis', dim), **kw)).view(T)
+    def amax(self, dim): return tensor(np.asarray(self).max(axis=dim))
     def max(self, dim): return NS(values=tensor(np.asarray(self).max(axis=dim)))
     def min(self, dim): return NS(values=tensor(np.asarray(self).min(axis=dim)))
     def all(self, dim=None, **kw): return tensor(np.asarray(self).all(axis=kw.pop("axis", dim), **kw))
@@ -60,8 +61,8 @@ class Clock:
 
 ns = dict(torch=torch, math=math, quat_apply=quat_apply, DogW1Phase=Clock,
           ManagerTermBase=type('Base', (), {'__init__': lambda self, cfg, env: None}))
-for file, names in [('phase_observations.py', {'moving_command'}), ('rewards.py', {'phase_gait_targets'}),
-                    ('tires_traversal.py', {'tire_approach_mask', 'TireObstacleClimbReward', 'tire_rolling_progress', 'tire_standing_posture'})]:
+for file, names in [('phase_observations.py', {'moving_command'}), ('rewards.py', {'phase_gait_targets', 'stepping_command'}),
+                    ('tires_traversal.py', {'clear_wheel_ground', 'flat_wheel_support', 'tire_approach_mask', 'TireObstacleClimbReward', 'tire_rolling_progress', 'tire_standing_posture'})]:
     nodes = [n for n in ast.parse((PATH / file).read_text()).body
              if isinstance(n, ast.Assign) and file == 'tires_traversal.py'
              or isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names]
@@ -176,6 +177,57 @@ class ResponseTest(unittest.TestCase):
         self.assertAlmostEqual(penalty(), .008)
         self.command[0, 0] = .2
         self.assertEqual(penalty(), 0.)
+
+    def test_level_parking_penalizes_a_splayed_joint_after_contact_loss(self):
+        self.command[:] = 0.
+        self.data.joint_pos = tensor([[.5] + [0.] * 11])
+        self.data.default_joint_pos = self.data.joint_pos * 0.
+        self.contact.current_contact_time[0, 0] = 0.
+        hits = tensor([[[0., 0., 0.], [0., 0., 0.]]])
+        for name in ('ground', 'ground_FL', 'ground_RR', 'ground_RL'):
+            self.env.scene.sensors[name] = NS(data=NS(ray_hits_w=hits.copy()))
+        self.env.scene.sensors['ground'].data.ray_hits_w = hits
+
+        def score():
+            return float(ns['tire_standing_posture'](
+                self.env, NS(name='robot', joint_ids=slice(None)), self.p['sensor_cfg'],
+                self.p['asset_cfg'], 'base_velocity', .05, .05, .06,
+                wheel_ground_sensors=('ground', 'ground_FL', 'ground_RR', 'ground_RL'), slow_max_speed=.2,
+            )[0])
+
+        self.data.joint_vel = tensor([[0.] * 12])
+        self.assertAlmostEqual(score(), .25 / 12 + .25)
+        self.data.root_pos_w[0, 0] = 2.
+        for speed in (-.2, .05, .15):
+            self.command[0, 0] = speed
+            self.assertAlmostEqual(score(), .25 / 12 + .25)
+        self.command[0, 2] = .2
+        self.assertAlmostEqual(score(), .25 / 12 + .25)
+        self.command[:] = 0.
+        hits[0, 1, 2] = .155
+        self.assertAlmostEqual(score(), .25 * (.25 / 12 + .25))
+        self.data.joint_pos[0, 0] = 0.
+        self.data.joint_pos[0, 3] = .5
+        self.assertAlmostEqual(score(), .25 / 12 + .25)
+        self.command[0, 0] = -.15
+        self.assertAlmostEqual(score(), .25 / 12 + .25)
+        self.data.joint_pos[0, 3] = 0.
+        self.data.joint_pos[0, 0] = .5
+        self.assertAlmostEqual(score(), .25 * (.25 / 12 + .25))
+
+    def test_cruising_only_penalizes_airborne_clear_wheels(self):
+        names = ('ground_FR', 'ground_FL', 'ground_RR', 'ground_RL')
+        for name in names:
+            self.env.scene.sensors[name] = NS(data=NS(ray_hits_w=tensor([[[0., 0., 0.]]])))
+        cfg = dict(sensor_name=names, min_speed=.05, yaw_threshold=.05, max_relief=.06)
+        self.command[0, 0] = .8
+        self.contact.current_contact_time[:] = 0.
+        self.env.scene.sensors[names[0]].data.ray_hits_w[..., 2] = .155
+        def score():
+            return float(ns['flat_wheel_support'](self.env, self.p['sensor_cfg'], 'base_velocity', cfg)[0])
+        self.assertAlmostEqual(score(), .75)
+        self.contact.current_contact_time[:, 1:] = 1.
+        self.assertEqual(score(), 0.)
 
     def test_tire_lift_can_start_in_stance_if_wheel_has_left_ground(self):
         self.reward.clock.phase[:] = .2

@@ -6,6 +6,7 @@ import torch
 from isaaclab.managers import ManagerTermBase, SceneEntityCfg
 from isaaclab.sensors import RayCaster
 
+from robot_lab.tasks.manager_based.locomotion.velocity.mdp.rewards import slow_roll_on_level_ground
 from robot_lab.terrain_raycast import raycast_mesh
 from .phase_observations import DogW1Phase, moving_command
 
@@ -63,7 +64,7 @@ class PhaseContactReward(ManagerTermBase):
 
     def __call__(self, env, sensor_cfg, command_name, cycle_time, stop_cycle_time, stop_duration,
                  translation_threshold, yaw_threshold, stance_ratio, phase_offset=0.5, contact_smoothing=0.07, centered=False,
-                 lateral_gait_threshold=None, reward_rolling_support=True):
+                 lateral_gait_threshold=None, reward_rolling_support=True, flat_roll=None):
         phase_features = self.clock(env, command_name, cycle_time, stop_cycle_time, stop_duration,
                                     translation_threshold, yaw_threshold)
         phase = self.clock.phase
@@ -81,6 +82,8 @@ class PhaseContactReward(ManagerTermBase):
         moving = moving_command(command, translation_threshold, yaw_threshold)
         if lateral_gait_threshold is not None and not reward_rolling_support:
             moving = moving & stepping
+            if flat_roll is not None:
+                moving |= slow_roll_on_level_ground(env, command, **flat_roll)
         upright = (-env.scene["robot"].data.projected_gravity_b[:, 2]).clamp(0.0, 0.7) / 0.7
         self.debug_metrics = {"desired_contact": stance.detach(), "actual_contact": contact.detach(),
                               "phase": phase_features.detach()}

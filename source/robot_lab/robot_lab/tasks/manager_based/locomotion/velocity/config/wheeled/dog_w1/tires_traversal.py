@@ -5,7 +5,7 @@ from isaaclab.managers import ManagerTermBase
 from isaaclab.utils.math import quat_apply
 
 from .phase_observations import DogW1Phase, moving_command
-from .rewards import phase_gait_targets
+from .rewards import phase_gait_targets, stepping_command
 
 # Shared with the mesh generator: one group contains four flat annular tires.
 TIRE_OUTER_RADIUS = 0.275
@@ -69,9 +69,30 @@ def tire_rolling_progress(env, asset_cfg, joint_cfg, sensor_cfg, command_name, w
     return wheel_score.mean(dim=1) * progress * moving * (longitudinal.abs() >= translation_threshold)
 
 
+def clear_wheel_ground(env, names, tolerance):
+    floor = env.scene.env_origins[:, 2:3]
+    return torch.stack([
+        (env.scene.sensors[name].data.ray_hits_w[..., 2] - floor).abs().amax(dim=1) < tolerance
+        for name in names
+    ], dim=1)
+
+
+def flat_wheel_support(env, sensor_cfg, command_name, flat_roll, lateral_gait_threshold=None):
+    """Charge for airborne wheels on clear floor during straight rolling only."""
+    command = env.command_manager.get_command(command_name)
+    moving = moving_command(command, flat_roll["min_speed"], flat_roll["yaw_threshold"])
+    if lateral_gait_threshold is not None:
+        # Turning and lateral translation have their own gait; do not punish lifted wheels.
+        moving = moving & ~stepping_command(command, lateral_gait_threshold, flat_roll["yaw_threshold"])
+    clear = clear_wheel_ground(env, flat_roll["sensor_name"], flat_roll["max_relief"])
+    airborne = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] <= 0.
+    return (clear & airborne).float().mean(dim=1) * moving
+
+
 def tire_standing_posture(env, asset_cfg, sensor_cfg, wheel_cfg, command_name,
                           translation_threshold, yaw_threshold, support_tolerance, slow_max_speed=None,
-                          flat_half_extent=0.65, rolling_joint_velocity_weight=0.02):
+                          flat_half_extent=0.65, rolling_joint_velocity_weight=0.02, terrain_sensor_cfg=None,
+                          wheel_ground_sensors=None, uneven_posture_scale=0.25, lateral_gait_threshold=None):
     """Favor nominal posture on level support, allowing different leg lengths on tires."""
     data = env.scene[asset_cfg.name].data
     contact = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] > 0.
@@ -84,8 +105,37 @@ def tire_standing_posture(env, asset_cfg, sensor_cfg, wheel_cfg, command_name,
     error = data.joint_pos[:, asset_cfg.joint_ids] - data.default_joint_pos[:, asset_cfg.joint_ids]
     command = env.command_manager.get_command(command_name)
     idle = ~moving_command(command, translation_threshold, yaw_threshold)
+    # 横移/偏航时腿要按相位摆动：保留很弱的回正，别再锁住标称站姿。
+    gate = torch.full_like(uneven, 1.0)
+    if lateral_gait_threshold is not None:
+        gate = torch.where(stepping_command(command, lateral_gait_threshold, yaw_threshold),
+                           torch.full_like(gate, 0.25), gate)
     posture_error = error.square().mean(dim=1)
     penalty = posture_error * posture_scale * idle
+    if wheel_ground_sensors is not None:
+        # Sensor order and joint triples are both FR, FL, RR, RL.
+        flat_legs = clear_wheel_ground(env, wheel_ground_sensors, support_tolerance)
+        if error.shape[1] != 3 * len(wheel_ground_sensors):
+            raise ValueError("Parking posture requires three ordered joints per wheel ground sensor.")
+        slow_limit = translation_threshold if slow_max_speed is None else slow_max_speed
+        slow = ((torch.linalg.vector_norm(command[:, :2], dim=1) <= slow_limit)
+                & (command[:, 2].abs() <= slow_limit))
+        # At cruising speed hold only clear legs. At low speed retain a weak target on the tire itself.
+        scale = torch.where(flat_legs, 1.0, uneven_posture_scale * slow[:, None])
+        squared = error.reshape(env.num_envs, -1, 3).square() * scale[:, :, None]
+        weighted_error = squared.reshape(env.num_envs, -1)
+        leg_velocity = data.joint_vel[:, asset_cfg.joint_ids].reshape(env.num_envs, -1, 3)
+        motion = (leg_velocity.square().clamp(max=25.0) * scale[:, :, None]).mean(dim=(1, 2))
+        nominal = weighted_error.mean(dim=1) + weighted_error.max(dim=1).values
+        return (nominal + rolling_joint_velocity_weight * motion) * torch.where(slow | idle, 1.0, 0.25) * gate
+    if terrain_sensor_cfg is not None:
+        # Ground geometry still identifies a level patch when a wheel loses contact.
+        ground = env.scene.sensors[terrain_sensor_cfg.name].data.ray_hits_w[..., 2]
+        relief = ground.max(dim=1).values - ground.min(dim=1).values
+        level = relief < support_tolerance
+        # A single splayed joint should matter even when the other eleven are nominal.
+        level_penalty = posture_error + error.square().max(dim=1).values
+        penalty = torch.where(idle & level, level_penalty, penalty)
     if slow_max_speed is not None:
         speed_x = command[:, 0].abs()
         straight = (command[:, 1].abs() < translation_threshold) & (command[:, 2].abs() < yaw_threshold)
@@ -99,7 +149,7 @@ def tire_standing_posture(env, asset_cfg, sensor_cfg, wheel_cfg, command_name,
         roll_penalty = posture_error + rolling_joint_velocity_weight * leg_speed
         # Keep the roll penalty weaker than the parking posture target.
         penalty += 0.5 * roll_penalty * (slow_roll & base_inside & wheels_inside)
-    return penalty
+    return penalty * gate
 
 
 class TireTraversalTracker:

@@ -25,6 +25,22 @@ class ParkingSlipTest(unittest.TestCase):
     def close(self, value, expected):
         np.testing.assert_allclose(np.asarray(value), np.asarray(expected), atol=1e-6)
 
+    def test_flat_drive_parks_with_only_a_velocity_target(self):
+        tree = ast.parse((TASK / "actions.py").read_text())
+        tree.body = [n for n in tree.body if getattr(n, "name", "") == "DogW1FlatWheelVelocityAction"]
+        self.ns["JointVelocityAction"] = object
+        exec(compile(tree, "actions.py", "exec"), self.ns)
+        drive = self.ns["DogW1FlatWheelVelocityAction"]()
+        drive._env = make_env()
+        drive._env.command[0] = 0.
+        drive.cfg = SimpleNamespace(command_name="base_velocity", translation_threshold=.05, yaw_threshold=.05)
+        drive._joint_ids = [0, 1]
+        drive.processed_actions = torch.tensor([[1., -2.], [3., -4.]])
+        targets = []
+        drive._asset = SimpleNamespace(set_joint_velocity_target=lambda value, joint_ids: targets.append(value))
+        drive.apply_actions()
+        self.close(targets[0], [[0., 0.], [3., -4.]])
+
     def test_both_wheel_signs_roll_without_slip_and_spin_is_detected(self):
         # Mirrored left/right spin, identical +X wheel-center translation.
         position = torch.tensor([[[0., .2, .08], [0., -.2, .08]]])

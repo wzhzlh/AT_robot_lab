@@ -40,6 +40,12 @@ except ImportError:
         def all(self, dim=None, **kwargs):
             return np.asarray(super().all(axis=dim, **kwargs)).view(Tensor)
 
+        def amax(self, dim):
+            return np.max(self, axis=dim)
+
+        def amin(self, dim):
+            return np.min(self, axis=dim)
+
         def detach(self):
             return self
 
@@ -58,7 +64,7 @@ except ImportError:
         zeros=lambda *shape, device=None, dtype=None: np.zeros(shape, dtype=dtype).view(Tensor),
         full=lambda shape, value, device=None, dtype=None: np.full(shape, value, dtype=dtype).view(Tensor),
         ones_like=lambda value, dtype=None: np.ones_like(value, dtype=dtype),
-        zeros_like=np.zeros_like, maximum=np.maximum, where=lambda condition, a, b: np.where(condition, a, b).view(Tensor), isfinite=np.isfinite,
+        logical_or=np.logical_or, clamp=np.clip, zeros_like=np.zeros_like, maximum=np.maximum, where=lambda condition, a, b: np.where(condition, a, b).view(Tensor), isfinite=np.isfinite,
         stack=lambda values, dim: np.stack(values, axis=dim).view(Tensor), sin=np.sin, cos=np.cos, sigmoid=lambda value: (1.0 / (1.0 + np.exp(-value))),
         linalg=SimpleNamespace(vector_norm=lambda value, dim: np.linalg.norm(value, axis=dim).view(Tensor)),
     )
@@ -160,6 +166,11 @@ class DogW1GaitTest(unittest.TestCase):
         second(self.env, **PARAMS)
         self.assertClose(first.phase, [.08, 0.])
 
+        self.env.command[0] = 0.
+        self.env.common_step_counter += 1
+        second(self.env, **PARAMS)
+        self.assertClose(first.phase, [0., 0.])
+
     def test_phase_targets_swap_diagonals_and_have_sine_clearance(self):
         phase = torch.tensor([.275, .775])
         stance, target = self.ns["phase_gait_targets"](phase, .55, .08)
@@ -191,6 +202,41 @@ class DogW1GaitTest(unittest.TestCase):
         np.testing.assert_allclose(np.asarray(reward(self.env, self.sensor, **PARAMS, stance_ratio=.55)), [.5, .5], atol=1e-5)
         self.env.command[:] = 0.
         self.assertClose(reward(self.env, self.sensor, **PARAMS, stance_ratio=.55), [0., 0.])
+
+    def test_tires_slow_roll_switches_gait_and_contact_together(self):
+        tree = ast.parse((TASK.parents[2] / "mdp/rewards.py").read_text())
+        tree.body = [n for n in tree.body if getattr(n, "name", "") in ("level_rolling_ground", "slow_roll_on_level_ground", "GaitReward")]
+        self.ns["RewTerm"] = object
+        exec(compile(tree, "mdp/rewards.py", "exec"), self.ns)
+        hits = torch.zeros(2, 2, 3)
+        hits[1, 0, 2] = .155
+        self.env.scene.sensors["terrain"] = SimpleNamespace(data=SimpleNamespace(ray_hits_w=hits))
+        cfg = dict(sensor_name=("terrain",), min_speed=.05, max_speed=.2,
+                   lateral_threshold=.05, yaw_threshold=.05, max_relief=.06)
+        contact = self.ns["PhaseContactReward"](SimpleNamespace(params={"sensor_cfg": self.sensor}), self.env)
+        self.env.scene.sensors[self.sensor.name].data.current_contact_time[:] = 1.
+        gait = object.__new__(self.ns["GaitReward"])
+        gait.synced_feet_pairs = ((0, 3), (1, 2))
+        gait._sync_reward_func = gait._async_reward_func = lambda *_: torch.ones_like(self.env.command[:, 0])
+        gait.command_name, gait.command_threshold, gait.velocity_threshold = "base_velocity", .1, .5
+        gait.asset = self.env.scene["robot"]
+        gait.asset.data.root_com_lin_vel_b = torch.zeros(2, 3)
+        for speed in (.05, -.05, .15, -.2, .201, 0.):
+            self.env.command[:] = 0.
+            self.env.command[:, 0] = speed
+            rolling = .05 <= abs(speed) <= .2
+            score = contact(self.env, **PARAMS, sensor_cfg=self.sensor, stance_ratio=.55,
+                            centered=True, lateral_gait_threshold=.05, reward_rolling_support=False, flat_roll=cfg)
+            self.assertClose(score, [float(rolling), 0.])
+            score = gait(self.env, .7, "base_velocity", .2, .5, .1, None, None, None, flat_roll=cfg)
+            active = abs(speed) > .1
+            self.assertClose(score, [float(active and not rolling), float(active)])
+        self.env.command[:, 0] = .15
+        for axis in (1, 2):
+            self.env.command[:, axis] = .05
+            mask = self.ns["slow_roll_on_level_ground"](self.env, self.env.command, **cfg)
+            self.assertClose(mask.float(), [0., 0.])
+            self.env.command[:, axis] = 0.
 
     def test_flat_centered_contact_removes_permanent_ground_support_bonus(self):
         reward = self.ns["PhaseContactReward"](SimpleNamespace(params={"sensor_cfg": self.sensor}), self.env)
@@ -282,6 +328,16 @@ class DogW1GaitTest(unittest.TestCase):
         for name in ("standing_posture", "zero_command_standing_joint",
                      "standing_joint_velocity", "standing_base_velocity"):
             self.assertClose(self.ns[name](self.env, "base_velocity", self.asset), [0., 0.])
+
+    def test_flat_clock_switches_between_rolling_and_stepping(self):
+        self.env.cfg = SimpleNamespace(phase_only_when_stepping=True)
+        clock = self.ns["DogW1Phase"](None, self.env)
+        for command, expected in (([.8, 0., 0.], 0.), ([.8, .05, 0.], .04),
+                                  ([0., 0., -.05], .08), ([-.8, 0., 0.], 0.)):
+            self.env.command[:] = torch.tensor([command, command])
+            self.env.common_step_counter += 1
+            clock(self.env, **PARAMS)
+            self.assertClose(clock.phase, [expected, expected])
 
     def test_flat_straight_roll_keeps_support_and_penalizes_leg_motion(self):
         data = self.env.scene["robot"].data

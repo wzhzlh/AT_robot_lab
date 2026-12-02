@@ -73,6 +73,8 @@ class DogW1Phase(ManagerTermBase):
         update = self._last_step != env.common_step_counter
         if self._speed_hysteresis is None:
             moving = moving_command(command, translation_threshold, yaw_threshold)
+            if getattr(getattr(env, "cfg", None), "phase_only_when_stepping", False):
+                moving = (command[:, 1].abs() >= translation_threshold) | (command[:, 2].abs() >= yaw_threshold)
             running = update & moving
             self._phase[~moving] = 0.0
         else:
@@ -80,7 +82,9 @@ class DogW1Phase(ManagerTermBase):
             speed = torch.linalg.vector_norm(command[:, :2], dim=-1)
             self._phase_running[update & (speed < low)] = False
             self._phase_running[update & (speed > high)] = True
-            running = update & self._phase_running
+            parked = ~moving_command(command, translation_threshold, yaw_threshold)
+            self._phase[update & parked] = 0.0
+            running = update & self._phase_running & ~parked
         self._phase[running] = (self._phase[running] + env.step_dt / cycle_time) % 1.0
         self._last_step[update] = env.common_step_counter
 

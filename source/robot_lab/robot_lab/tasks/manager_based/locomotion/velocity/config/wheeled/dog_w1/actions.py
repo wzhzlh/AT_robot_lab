@@ -46,6 +46,17 @@ class DogW1WheelVelocityAction(JointVelocityAction):
         self._asset.set_joint_effort_target(effort, joint_ids=self._joint_ids)
 
 
+class DogW1FlatWheelVelocityAction(JointVelocityAction):
+    """Command zero wheel speed while parked, with no auxiliary holding torque."""
+
+    def apply_actions(self):
+        cfg = self.cfg
+        command = self._env.command_manager.get_command(cfg.command_name)
+        moving = moving_command(command, cfg.translation_threshold, cfg.yaw_threshold)
+        target = torch.where(moving[:, None], self.processed_actions, torch.zeros_like(self.processed_actions))
+        self._asset.set_joint_velocity_target(target, joint_ids=self._joint_ids)
+
+
 @configclass
 class DogW1WheelVelocityActionCfg(JointVelocityActionCfg):
     class_type = DogW1WheelVelocityAction

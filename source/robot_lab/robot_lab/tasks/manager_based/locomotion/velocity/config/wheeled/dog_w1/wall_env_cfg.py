@@ -212,7 +212,7 @@ def wall_configure_rewards(cfg):
         params={"asset_cfg": feet, "wall_x": cfg.wall_x,
                 "wall_thickness": cfg.wall_thickness, "wall_length": cfg.wall_length,
                     "progress_scale": 3.0, "success_bonus": 10.0,
-                    "progress_limit": 0.6, "base_margin": 0.35, "foot_margin": 0.08,
+                    "progress_limit": 0.6, "base_margin": getattr(cfg, "wall_base_margin", 0.35), "foot_margin": 0.08,
                     "lane_margin": 0.3, "upright_threshold": 0.94,
                     "max_angular_speed": 0.6, "max_linear_speed": 0.8,
                     "min_base_height": 0.22, "max_base_height": 0.55,
@@ -249,7 +249,7 @@ def wall_configure_rewards(cfg):
             "response_timeout": 6.0,        # s after first valid wall contact
             "max_base_contact_time": 0.5,   # s of sustained body pushing
             "base_margin": 0.35, "foot_margin": 0.08,
-            "lane_half_width": 0.55, "near_margin": 0.2,
+            "lane_half_width": max(0.3, cfg.wall_length / 2 - 0.3), "near_margin": 0.2,
             "target_speed": 0.4,           # m/s, not raw unsigned joint speed
             "hip_outward_signs": [1., -1., -1., 1.],  # FL, FR, RL, RR URDF signs
             "hip_target": 0.15, "hip_sigma": 0.12,  # rad, bounded target
@@ -272,36 +272,63 @@ def wall_configure_rewards(cfg):
 
 @configclass
 class ATDogDogW1WallEnvCfg(ATDogDogW1FlatEnvCfg):
-    """Fixed 30 cm wall. No additional actor/critic inputs in this first experiment."""
+    """四面围墙的 4m x 4m 场地；+X 墙仍作为越障目标墙。"""
 
-    # 墙体参数统一在这里修改，单位 m；重启训练/创建环境后生效。
-    wall_height = 0.30     # 墙高
-    wall_thickness = 0.08  # 前进方向厚度
-    wall_length = 1.8      # 横向长度
-    wall_x = 1.0          # 相对环境原点的墙体中心 X
+    # 场地参数统一在这里修改，单位 m；重启训练/创建环境后生效。
+    arena_grid = 3         # 3x3 共 9 个场地
+    arena_size = 4.0       # 围墙内侧净空边长
+    arena_gap = 2.0        # 相邻空地之间的净距，单位 m
+    wall_height = 0.15     # 墙高
+    wall_thickness = 0.08  # 墙体厚度
+    wall_base_margin = 0.30  # 越墙成功所需的机身越过墙面距离
+    wall_x = 2.04          # +X 墙中心，__post_init__ 会重算
+    wall_length = 4.16     # 单面墙长度，__post_init__ 会重算
 
     def __post_init__(self):
         super().__post_init__()
         self.episode_length_s = 12.
-        self.scene.env_spacing = 5.
-        self.scene.wall = RigidObjectCfg(
-            prim_path="{ENV_REGEX_NS}/Wall",
-            spawn=sim_utils.CuboidCfg(
-                size=(self.wall_thickness, self.wall_length, self.wall_height),
-                activate_contact_sensors=True,
-                rigid_props=sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=True, disable_gravity=True),
-                collision_props=sim_utils.CollisionPropertiesCfg(),
-                mass_props=sim_utils.MassPropertiesCfg(mass=100.),
-                physics_material=sim_utils.RigidBodyMaterialCfg(static_friction=1., dynamic_friction=1.),
-                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(.55, .35, .15)),
-            ),
-            init_state=RigidObjectCfg.InitialStateCfg(pos=(self.wall_x, 0., self.wall_height / 2)),
-        )
+
+        half_size = self.arena_size / 2
+        outer_size = self.arena_size + 2 * self.wall_thickness
+        self.wall_x = half_size + self.wall_thickness / 2
+        self.wall_length = outer_size
+        self.scene.num_envs = self.arena_grid ** 2
+        # env_spacing 是世界原点间距；空地间距 = spacing - arena_size。
+        self.scene.env_spacing = self.arena_size + self.arena_gap
+
+        def make_wall(name, size, pos):
+            return RigidObjectCfg(
+                prim_path=f"{{ENV_REGEX_NS}}/{name}",
+                spawn=sim_utils.CuboidCfg(
+                    size=size,
+                    activate_contact_sensors=True,
+                    rigid_props=sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=True, disable_gravity=True),
+                    collision_props=sim_utils.CollisionPropertiesCfg(),
+                    mass_props=sim_utils.MassPropertiesCfg(mass=100.),
+                    physics_material=sim_utils.RigidBodyMaterialCfg(static_friction=1., dynamic_friction=1.),
+                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(.55, .35, .15)),
+                ),
+                init_state=RigidObjectCfg.InitialStateCfg(pos=pos),
+            )
+
+        z = self.wall_height / 2
+        along_y = (self.wall_thickness, outer_size, self.wall_height)
+        along_x = (outer_size, self.wall_thickness, self.wall_height)
+        wall_specs = {
+            "WallFront": (along_y, (self.wall_x, 0., z)),
+            "WallBack": (along_y, (-self.wall_x, 0., z)),
+            "WallLeft": (along_x, (0., -self.wall_x, z)),
+            "WallRight": (along_x, (0., self.wall_x, z)),
+        }
+        for name, (size, pos) in wall_specs.items():
+            setattr(self.scene, name, make_wall(name, size, pos))
+
+        wall_paths = [f"{{ENV_REGEX_NS}}/{name}" for name in wall_specs]
         for body in ("FL_thigh", "FL_calf", "FL_foot", "FR_thigh", "FR_calf", "FR_foot", "RL_foot", "RR_foot", "base"):
             setattr(self.scene, "wall_contact_" + body, ContactSensorCfg(
                 prim_path="{ENV_REGEX_NS}/Robot/" + body,
                 update_period=0.0, history_length=1,
-                filter_prim_paths_expr=["{ENV_REGEX_NS}/Wall"],
+                filter_prim_paths_expr=wall_paths,
             ))
         command = self.commands.base_velocity
         command.heading_command = True
@@ -330,5 +357,11 @@ class ATDogDogW1WallEnvCfg(ATDogDogW1FlatEnvCfg):
         self.terminations.wall_response_failed = DoneTerm(func=wall_response_failed)
         self.terminations.bad_orientation.params["limit_angle"] = 1.4
         self.terminations.wall_success = DoneTerm(func=wall_success, time_out=True)
-        self.terminations.wall_out_of_lane = DoneTerm(func=wall_out_of_lane, params={"half_width": .55, "min_x": -.5, "max_x": 2.5})
+        self.terminations.wall_out_of_lane = DoneTerm(func=wall_out_of_lane, params={
+            "half_width": half_size - 0.3,
+            "min_x": -half_size + 0.1,
+            # 必须大于越墙成功判定所需的 base.x：wall_x + 厚度/2 + base_margin。
+            "max_x": (self.wall_x + self.wall_thickness / 2
+                      + self.wall_base_margin + 0.15),
+        })
         self.disable_zero_weight_rewards()

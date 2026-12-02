@@ -187,6 +187,26 @@ def wheel_vel_zero_cmd_l2(
     return error * (torch.linalg.norm(command, dim=1) <= command_threshold)
 
 
+def level_rolling_ground(env, sensor_name, max_relief):
+    if isinstance(sensor_name, str):
+        heights = env.scene.sensors[sensor_name].data.ray_hits_w[..., 2]
+        return heights.amax(dim=1) - heights.amin(dim=1) < max_relief
+    # A raised tire top is locally flat too. Compare wheel-local rays to the tile floor.
+    floor = env.scene.env_origins[:, 2:3]
+    clear = [(env.scene.sensors[name].data.ray_hits_w[..., 2] - floor).abs().amax(dim=1) < max_relief
+             for name in sensor_name]
+    return torch.stack(clear, dim=1).all(dim=1)
+
+
+def slow_roll_on_level_ground(env, command, sensor_name, min_speed, max_speed,
+                              lateral_threshold, yaw_threshold, max_relief):
+    """Identify slow longitudinal rolling with level ground across the terrain scan."""
+    speed = command[:, 0].abs()
+    return ((speed >= min_speed) & (speed <= max_speed)
+            & (command[:, 1].abs() < lateral_threshold) & (command[:, 2].abs() < yaw_threshold)
+            & level_rolling_ground(env, sensor_name, max_relief))
+
+
 class GaitReward(ManagerTermBase):
     """Gait enforcing reward term for quadrupeds.
 
@@ -233,6 +253,7 @@ class GaitReward(ManagerTermBase):
         synced_feet_pair_names,
         asset_cfg: SceneEntityCfg,
         sensor_cfg: SceneEntityCfg,
+        flat_roll: dict | None = None,
     ) -> torch.Tensor:
         """Compute the reward.
 
@@ -255,14 +276,17 @@ class GaitReward(ManagerTermBase):
         async_reward_3 = self._async_reward_func(self.synced_feet_pairs[1][0], self.synced_feet_pairs[0][1])
         async_reward = async_reward_0 * async_reward_1 * async_reward_2 * async_reward_3
         # only enforce gait if cmd > 0
-        cmd = torch.linalg.norm(env.command_manager.get_command(self.command_name), dim=1)
-        body_vel = torch.linalg.norm(self.asset.data.root_com_lin_vel_b[:, :2], dim=1)
+        command = env.command_manager.get_command(self.command_name)
+        cmd = torch.linalg.vector_norm(command, dim=1)
+        body_vel = torch.linalg.vector_norm(self.asset.data.root_com_lin_vel_b[:, :2], dim=1)
         reward = torch.where(
             torch.logical_or(cmd > self.command_threshold, body_vel > self.velocity_threshold),
             sync_reward * async_reward,
             0.0,
         )
         reward *= torch.clamp(-env.scene["robot"].data.projected_gravity_b[:, 2], 0, 0.7) / 0.7
+        if flat_roll is not None:
+            reward = torch.where(slow_roll_on_level_ground(env, command, **flat_roll), 0.0, reward)
         return reward
 
     """

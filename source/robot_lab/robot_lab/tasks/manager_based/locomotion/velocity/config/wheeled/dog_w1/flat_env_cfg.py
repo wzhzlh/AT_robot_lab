@@ -21,7 +21,7 @@ from robot_lab.tasks.manager_based.locomotion.velocity.velocity_env_cfg import (
 ##
 from robot_lab.assets.atdog import AT_DOG_W1_CFG  # isort: skip
 from .rewards import standing_joint_velocity, standing_posture, standing_base_velocity, zero_command_standing_joint
-from .actions import DogW1WheelVelocityActionCfg
+from .actions import DogW1FlatWheelVelocityAction, DogW1WheelVelocityActionCfg
 from .commands import DogW1FlatVelocityCommand, DogW1VelocityCommand
 from .phase_observations import DogW1Phase
 from .observations import dog_w1_joint_pos_scale, dog_w1_joint_vel_scale, joint_pos_rel_without_wheel
@@ -105,15 +105,16 @@ def flat_configure_task_reward_values(cfg):
     # --- 能耗与平滑：腿关节保留摆动幅度，轮关节只做轻约束 ---
     rewards.joint_torques_l2.weight = -2e-6  # 腿力矩成本，量级极小以免压制摆动
     rewards.joint_torques_l2.params["asset_cfg"].joint_names = cfg.leg_joint_names
-    rewards.joint_torques_wheel_l2.weight = -0.35  # 保留轮力矩惩罚，减轻对正常滚行驱动的限制
+    # 平地直行靠轮子驱动，轮力矩成本压到很低，避免策略为了省力矩去抬腿
+    rewards.joint_torques_wheel_l2.weight = -0.15  # 轮力矩成本，只做安全约束
     rewards.joint_torques_wheel_l2.params["asset_cfg"].joint_names = cfg.wheel_joint_names
     rewards.joint_vel_l2.weight = 0.0  # 腿速惩罚关闭，摆腿需要快速响应
     rewards.joint_vel_l2.params["asset_cfg"].joint_names = cfg.leg_joint_names
-    rewards.joint_vel_wheel_l2.weight = -0.001 # 轻微轮速惩罚，不阻碍速度跟踪
+    rewards.joint_vel_wheel_l2.weight = -0.005  # 轻微轮速惩罚，抑制停机附近空转
     rewards.joint_vel_wheel_l2.params["asset_cfg"].joint_names = cfg.wheel_joint_names
     rewards.joint_acc_l2.weight = -1.5e-5  # 腿加速度 L2，动作更平滑易部署
     rewards.joint_acc_l2.params["asset_cfg"].joint_names = cfg.leg_joint_names
-    rewards.joint_acc_wheel_l2.weight = -2.5e-6  # 轮加速度 L2，抑制轮速突变
+    rewards.joint_acc_wheel_l2.weight = -1.0e-5  # 轮加速度 L2，抑制轮速来回抖动
     rewards.joint_acc_wheel_l2.params["asset_cfg"].joint_names = cfg.wheel_joint_names
     rewards.joint_pos_limits.weight = -5.0  # 靠近关节限位时强惩罚
     rewards.joint_pos_limits.params["asset_cfg"].joint_names = cfg.leg_joint_names
@@ -130,7 +131,7 @@ def flat_configure_task_reward_values(cfg):
     rewards.wheel_vel_penalty.weight = 0.0  # 通用轮速惩罚关闭，交给零命令专用项
     rewards.wheel_vel_penalty.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.wheel_vel_penalty.params["asset_cfg"].joint_names = cfg.wheel_joint_names
-    rewards.wheel_vel_zero_cmd_l2.weight = -30.0  # 零命令时惩罚轮速，配合 parking brake 站稳
+    rewards.wheel_vel_zero_cmd_l2.weight = -80.0  # 零命令时重罚轮速，杜绝停机时轮子乱转
     rewards.wheel_vel_zero_cmd_l2.func = stationary_wheel_velocity
     rewards.wheel_vel_zero_cmd_l2.params = {
         "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.wheel_joint_names, preserve_order=True),
@@ -167,7 +168,7 @@ def flat_configure_task_reward_values(cfg):
     rewards.track_ang_vel_z_exp.weight = 60.0  # 保留转向跟踪，给横移更多训练权重
 
     # --- 步态：旧的腾空/足高项关闭，统一由相位目标驱动 ---
-    rewards.feet_air_time.weight = 0.0  # 由相位接触目标取代
+    rewards.feet_air_time.weight = 0.0  # 平地关闭抬轮奖励：直行只靠轮子滚动，不再鼓励抬腿
     rewards.feet_air_time.params["threshold"] = 0.35
     rewards.feet_air_time.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_contact.weight = 15.0  # 相位匹配的支撑/摆动奖励，权重大以稳定步态
@@ -197,7 +198,7 @@ def flat_configure_dog_w1_phase_swing_reward(cfg):
     phase_params = cfg.observations.policy.phase.params
     cfg.rewards.phase_swing_clearance = RewTerm(
         func=PhaseSwingClearance,
-        weight=-10.0,  # 摆动相高度误差惩罚，权重大保证抬轮干净
+        weight=-0.0,  # 摆动相高度误差惩罚，权重大保证抬轮干净
         params={
             "asset_cfg": SceneEntityCfg(
                 "robot", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
@@ -450,6 +451,18 @@ class ATDogDogW1FlatEnvCfg(LocomotionVelocityRoughEnvCfg):
         # If the weight of rewards is 0, set rewards to None
         if self.__class__.__name__ == "ATDogDogW1FlatEnvCfg":
             self.commands.base_velocity.class_type = DogW1FlatVelocityCommand
+            self.phase_only_when_stepping = True
+            self.actions.joint_vel.class_type = DogW1FlatWheelVelocityAction
+            self.actions.joint_vel.brake_stiffness = 0.0
+            self.actions.joint_vel.brake_damping = 0.0
+            self.actions.joint_vel.brake_effort_limit = 0.0
+            # 平地专属：直行冻结相位、纯轮滚，靠腿静止项压住抬腿倾向；
+            # 停车时腿速/姿态/机身漂移都给更重的惩罚，避免轮子被拖动。
+            self.rewards.standing_joint_motion.weight = -8.0
+            self.rewards.standing_posture.weight = -40.0
+            self.rewards.zero_cmd_standing_joint.weight = -25.0
+            self.rewards.standing_base_velocity.weight = -10.0
+            self.rewards.wheel_vel_variance.weight = 0.0
             self.disable_zero_weight_rewards()
 
         # ------------------------------Terminations------------------------------
