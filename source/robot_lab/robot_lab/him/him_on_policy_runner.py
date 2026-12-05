@@ -422,6 +422,18 @@ class HIMOnPolicyRunner:
             return self.env.get_observations()
         return privileged_obs
 
+    def _clamp_exploration_std(self):
+        """把探索噪声限制在配置范围内，避免恢复训练时 std 漂移过大。"""
+        min_std = getattr(self.cfg, "training_start_min_std", None)
+        max_std = getattr(self.cfg, "training_start_max_std", None)
+        if min_std is None and max_std is None:
+            return
+        with torch.no_grad():
+            if min_std is not None:
+                self.alg.actor_critic.std.clamp_(min=min_std)
+            if max_std is not None:
+                self.alg.actor_critic.std.clamp_(max=max_std)
+
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False):
         if self.log_dir is not None and self.writer is None:
             self.writer = SummaryWriter(log_dir=self.log_dir, flush_secs=10)
@@ -432,6 +444,8 @@ class HIMOnPolicyRunner:
                 self.env.episode_length_buf, high=int(self.env.max_episode_length)
             )
 
+        # 开始采样前调整探索噪声，兼容加载低噪声的旧检查点。
+        self._clamp_exploration_std()
         obs = self.env.get_observations().to(self.device)
         critic_obs = self._get_critic_observations().to(self.device)
         self.alg.actor_critic.train()
@@ -456,6 +470,7 @@ class HIMOnPolicyRunner:
 
         tot_iter = self.current_learning_iteration + num_learning_iterations
         for iteration in range(self.current_learning_iteration, tot_iter):
+            self._clamp_exploration_std()
             start = time.time()
             episodes_completed = 0
             timer.reset()

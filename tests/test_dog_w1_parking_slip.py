@@ -25,12 +25,18 @@ class ParkingSlipTest(unittest.TestCase):
     def close(self, value, expected):
         np.testing.assert_allclose(np.asarray(value), np.asarray(expected), atol=1e-6)
 
-    def test_flat_drive_parks_with_only_a_velocity_target(self):
+    def test_parking_has_no_upper_spring_torque(self):
+        source = (TASK / "actions.py").read_text()
+        self.assertNotIn("parking_brake_step", source)
+        self.assertNotIn("brake_stiffness", source)
+        self.assertNotIn("set_joint_effort_target", source)
+
+    def test_wheel_drive_parks_with_only_a_velocity_target(self):
         tree = ast.parse((TASK / "actions.py").read_text())
-        tree.body = [n for n in tree.body if getattr(n, "name", "") == "DogW1FlatWheelVelocityAction"]
+        tree.body = [n for n in tree.body if getattr(n, "name", "") == "DogW1WheelVelocityAction"]
         self.ns["JointVelocityAction"] = object
         exec(compile(tree, "actions.py", "exec"), self.ns)
-        drive = self.ns["DogW1FlatWheelVelocityAction"]()
+        drive = self.ns["DogW1WheelVelocityAction"]()
         drive._env = make_env()
         drive._env.command[0] = 0.
         drive.cfg = SimpleNamespace(command_name="base_velocity", translation_threshold=.05, yaw_threshold=.05)
@@ -59,28 +65,6 @@ class ParkingSlipTest(unittest.TestCase):
             center, com, torch.tensor([[[0., .02, 0.]]]), torch.tensor([[[0., 0., 2.]]]), .08,
         )
         self.close(result, [[[0., 0., 0.]]])
-
-    def test_stop_captures_angle_holds_releases_and_recaptures(self):
-        step = self.ns["parking_brake_step"]
-        pos = torch.tensor([[1., 2.]])
-        vel = torch.zeros(1, 2)
-        moving = torch.tensor([False])
-        locked, hold, target, effort = step(pos, vel, moving, torch.tensor([False]),
-                                           torch.zeros(1, 2), torch.tensor([[5., -5.]]), 20., 2., 15.)
-        self.close(hold, pos)
-        self.close(target, [[0., 0.]])
-        self.close(effort, [[0., 0.]])
-        locked, hold, target, effort = step(pos + .1, vel, moving, locked, hold, target, 20., 2., 15.)
-        self.close(hold, pos)
-        self.close(effort, [[-2., -2.]])
-        _, _, _, effort = step(pos + 10., vel, moving, locked, hold, target, 20., 2., 15.)
-        self.close(effort, [[-15., -15.]])
-        locked, hold, target, effort = step(pos, vel, torch.tensor([True]), locked, hold,
-                                           torch.tensor([[4., -4.]]), 20., 2., 15.)
-        self.close(target, [[4., -4.]])
-        self.close(effort, [[0., 0.]])
-        _, hold, _, _ = step(pos + 2., vel, moving, locked, hold, target, 20., 2., 15.)
-        self.close(hold, pos + 2.)
 
     def test_stationary_gate_allows_pure_yaw_and_lateral_motion(self):
         env = make_env()

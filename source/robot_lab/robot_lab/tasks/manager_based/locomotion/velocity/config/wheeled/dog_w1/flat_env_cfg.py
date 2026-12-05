@@ -21,7 +21,7 @@ from robot_lab.tasks.manager_based.locomotion.velocity.velocity_env_cfg import (
 ##
 from robot_lab.assets.atdog import AT_DOG_W1_CFG  # isort: skip
 from .rewards import standing_joint_velocity, standing_posture, standing_base_velocity, zero_command_standing_joint
-from .actions import DogW1FlatWheelVelocityAction, DogW1WheelVelocityActionCfg
+from .actions import DogW1WheelVelocityActionCfg
 from .commands import DogW1FlatVelocityCommand, DogW1VelocityCommand
 from .phase_observations import DogW1Phase
 from .observations import dog_w1_joint_pos_scale, dog_w1_joint_vel_scale, joint_pos_rel_without_wheel
@@ -452,10 +452,7 @@ class ATDogDogW1FlatEnvCfg(LocomotionVelocityRoughEnvCfg):
         if self.__class__.__name__ == "ATDogDogW1FlatEnvCfg":
             self.commands.base_velocity.class_type = DogW1FlatVelocityCommand
             self.phase_only_when_stepping = True
-            self.actions.joint_vel.class_type = DogW1FlatWheelVelocityAction
-            self.actions.joint_vel.brake_stiffness = 0.0
-            self.actions.joint_vel.brake_damping = 0.0
-            self.actions.joint_vel.brake_effort_limit = 0.0
+            # 停车只发零速度目标，不叠加任何上层保持力矩。
             # 平地专属：直行冻结相位、纯轮滚，靠腿静止项压住抬腿倾向；
             # 停车时腿速/姿态/机身漂移都给更重的惩罚，避免轮子被拖动。
             self.rewards.standing_joint_motion.weight = -8.0

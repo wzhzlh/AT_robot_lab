@@ -40,6 +40,9 @@ except ImportError:
         def all(self, dim=None, **kwargs):
             return np.asarray(super().all(axis=dim, **kwargs)).view(Tensor)
 
+        def any(self, dim=None, **kwargs):
+            return np.asarray(super().any(axis=kwargs.pop("axis", dim), **kwargs)).view(Tensor)
+
         def amax(self, dim):
             return np.max(self, axis=dim)
 

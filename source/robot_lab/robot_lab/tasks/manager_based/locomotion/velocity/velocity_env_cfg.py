@@ -346,8 +346,8 @@ class EventCfg:
         mode="reset",
         params={
             "asset_cfg": SceneEntityCfg("robot", body_names=""),
-            "force_range": (-10.0, 10.0),
-            "torque_range": (-10.0, 10.0),
+            "force_range": (-5.0, 5.0),
+            "torque_range": (-5.0, 5.0),
         },
     )
 
@@ -388,6 +388,8 @@ class EventCfg:
             },
         },
     )
+
+    randomize_wall_material = None
 
     # interval
     randomize_push_robot = EventTerm(

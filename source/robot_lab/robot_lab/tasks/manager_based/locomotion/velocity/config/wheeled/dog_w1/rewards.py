@@ -64,7 +64,7 @@ class PhaseContactReward(ManagerTermBase):
 
     def __call__(self, env, sensor_cfg, command_name, cycle_time, stop_cycle_time, stop_duration,
                  translation_threshold, yaw_threshold, stance_ratio, phase_offset=0.5, contact_smoothing=0.07, centered=False,
-                 lateral_gait_threshold=None, reward_rolling_support=True, flat_roll=None):
+                 lateral_gait_threshold=None, reward_rolling_support=True, flat_roll=None, wall_contact_gait=False):
         phase_features = self.clock(env, command_name, cycle_time, stop_cycle_time, stop_duration,
                                     translation_threshold, yaw_threshold)
         phase = self.clock.phase
@@ -74,6 +74,14 @@ class PhaseContactReward(ManagerTermBase):
             stepping = stepping_command(command, lateral_gait_threshold, yaw_threshold)
             stance = torch.where(stepping[:, None], stance, torch.ones_like(stance))
         contact = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] > 0.0
+        if wall_contact_gait:
+            state = env.reward_manager.get_term_cfg("wall_response_hip").func
+            state.evaluate(env)
+            wall = env.command_manager.get_term(command_name).wall_episode
+            step_on_flat = ~wall & stepping_command(command, translation_threshold, yaw_threshold)
+            stance = torch.where(step_on_flat[:, None], stance, torch.ones_like(stance))
+            # 优先腿允许离地，也允许贴墙滚动，两种接触状态都由抬升和推进项引导。
+            stance = torch.where(state.values["swing_eligible"], torch.full_like(stance.float(), 0.5), stance)
         match = 1.0 - (contact.float() - stance.float()).square().mean(dim=1)
         if centered:
             # Per wheel: +1 for correct support/swing, -1 for wrong state.

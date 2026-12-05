@@ -222,7 +222,16 @@ class ATDogDogW1TiresHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
 
 @configclass
 class ATDogDogW1WallHIMRunnerCfg(ATDogDogW1FlatHIMRunnerCfg):
+    training_start_min_std = 0.25
+    training_start_max_std = 0.5  # 限制探索噪声上限，避免 std 在自适应学习率下涨到 1.0 以上
+
     def __post_init__(self):
         super().__post_init__()
+        # 延长采样和优势估计窗口，让后轮越墙、落地的回报能影响更早的抬轮动作。
+        self.num_steps_per_env = 32
+        self.algorithm.gamma = 0.995
+        self.algorithm.lam = 0.97
+        self.policy.init_noise_std = 0.4
+        self.algorithm.entropy_coef = 0.003
         self.experiment_name = "atdog_dog_w1_wall_him"
         self.max_iterations = 10000
