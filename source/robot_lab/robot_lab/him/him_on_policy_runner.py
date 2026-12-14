@@ -48,6 +48,25 @@ class HIMOnPolicyRunner:
                 self.policy_cfg.get("actor_obs_normalization") or self.policy_cfg.get("critic_obs_normalization")):
             raise ValueError("HIM running observation normalization is unsupported; use fixed observation term scales.")
         self.policy_cfg.pop("estimator_target_term_names", None)
+        terrain_scan_term_name = self.policy_cfg.pop("terrain_scan_term_name", None)
+        if terrain_scan_term_name is not None:
+            scan_slice = self.env.critic_term_slices.get(terrain_scan_term_name)
+            if scan_slice is None:
+                raise ValueError(
+                    f"Terrain scan term {terrain_scan_term_name!r} is missing from the critic observation group."
+                )
+            centers_name = self.policy_cfg.pop("terrain_centers_term_name")
+            centers = self.env.critic_term_slices[centers_name] if self.policy_cfg["terrain_center_count"] else slice(scan_slice.stop, scan_slice.stop)
+            plan_name = self.policy_cfg.pop("terrain_plan_term_name")
+            plan = self.env.critic_term_slices[plan_name] if self.policy_cfg["terrain_plan_dim"] else slice(scan_slice.stop, scan_slice.stop)
+            map_x, map_y = self.policy_cfg["terrain_map_shape"]
+            if (scan_slice.stop - scan_slice.start != map_x * map_y
+                    or centers.stop - centers.start != 3 * self.policy_cfg["terrain_center_count"]
+                    or plan.stop - plan.start != self.policy_cfg["terrain_plan_dim"]):
+                raise ValueError("教师局部图、桩中心和足端计划输入维度不符合配置。")
+            self.policy_cfg["terrain_scan_slice"] = (scan_slice.start, scan_slice.stop)
+            self.policy_cfg["terrain_centers_slice"] = (centers.start, centers.stop)
+            self.policy_cfg["terrain_plan_slice"] = (plan.start, plan.stop)
         if self.env.num_privileged_obs is None:
             raise ValueError(
                 "HIM requires a dedicated critic observation group; "
@@ -226,12 +245,21 @@ class HIMOnPolicyRunner:
                     "Use --him_allow_observation_migration only for the known ATDog2 phase/critic-noise change. "
                     "--him_allow_legacy_checkpoint only applies to checkpoints without a contract."
                 )
-        model_state = loaded_dict["model_state_dict"]
+        model_state = dict(loaded_dict["model_state_dict"])
+        current_state = self.alg.actor_critic.state_dict()
+        for name in ("value_mean", "value_var", "value_count"):
+            key = name
+            if key not in model_state or weights_only:
+                model_state[key] = current_state[key]
         if critic_input_migrated:
+            model = self.alg.actor_critic
+            if weights_only and getattr(model, "terrain_encoder", None) is not None and "terrain_encoder.0.weight" not in model_state:
+                model_state = self._expand_blind_actor(model, model_state)
             model_state = self._migrate_critic_input_weights(model_state, saved_contract, current_contract)
             print(
                 "[WARN] HIM critic input layout changed: matched input columns by observation name/definition; "
-                "removed columns discarded, new/changed inputs zero-initialized. "
+                "new critic columns zero-initialized; terrain map/planner encoder columns initialized for the "
+                "new local-map contract while matching stone-center columns are retained. "
                 "PPO optimizer starts fresh; saved iteration retained. Value estimates must readapt."
             )
         if critic_input_migrated or observation_migrated:
@@ -263,6 +291,21 @@ class HIMOnPolicyRunner:
             print("[INFO] HIM weights initialized; iteration and both optimizer states start fresh.")
         else:
             self.current_learning_iteration = int(loaded_dict.get("iter", 0))
+
+    @staticmethod
+    def _expand_blind_actor(model, source):
+        """先保留本体输入的映射，地形特征在第一次 PPO 更新时开始影响动作。"""
+        key = "actor.0.weight"
+        weight = model.actor[0].weight
+        base_width = weight.shape[1] - model.terrain_latent_dim
+        if source[key].shape != (weight.shape[0], base_width):
+            raise ValueError("热启动策略的首层与本体输入宽度不匹配。")
+        expanded = torch.zeros_like(weight)
+        expanded[:, :base_width] = source[key]
+        return {
+            **source, key: expanded,
+            **{f"terrain_encoder.{k}": v for k, v in model.terrain_encoder.state_dict().items()},
+        }
 
     @classmethod
     def _is_atdog2_observation_migration(cls, saved: dict, current: dict) -> bool:
@@ -349,15 +392,49 @@ class HIMOnPolicyRunner:
         if source.shape != (target.shape[0], old_width) or target.shape[1] != new_width:
             raise ValueError("Critic first layer does not match checkpoint/current observation contracts")
         adapted = dict(checkpoint_state)
-        for name, value in checkpoint_state.items():
-            if name != key and value.shape != current_state[name].shape:
-                raise ValueError(f"Cannot migrate non-input parameter {name}: {value.shape} -> {current_state[name].shape}")
         weight = torch.zeros_like(target)
         for name, (start, stop, descriptor) in new.items():
             if name in old and old[name][2] == descriptor:
                 old_start, old_stop, _ = old[name]
                 weight[:, start:stop] = source[:, old_start:old_stop]
         adapted[key] = weight
+        terrain_key = "terrain_encoder.0.weight"
+        if terrain_key in checkpoint_state and terrain_key in current_state:
+            old_terrain = checkpoint_state[terrain_key]
+            new_terrain = current_state[terrain_key]
+            center_width = 3 * self.alg.actor_critic.terrain_center_count
+            map_width = self.alg.actor_critic.terrain_map_shape[0] * self.alg.actor_critic.terrain_map_shape[1]
+            if (old_terrain.shape[0] != new_terrain.shape[0]
+                    or old_terrain.shape[1] < center_width or new_terrain.shape[1] != map_width + center_width
+                    + self.alg.actor_critic.terrain_plan_dim):
+                raise ValueError("Cannot migrate terrain encoder after changing its latent or center dimensions")
+            migrated_terrain = torch.zeros_like(new_terrain)
+            saved_critic_terms = saved.get("groups", {}).get("critic", [])
+            old_plan_width = next(
+                (term["dim"] for term in saved_critic_terms if term["name"] == "foot_plan"), 0
+            )
+            old_scan_width = old_terrain.shape[1] - center_width - old_plan_width
+            if old_scan_width < 0:
+                raise ValueError("Checkpoint terrain encoder is missing its local map or stone-center inputs")
+            old_center_start = old_scan_width
+            migrated_terrain[:, map_width:map_width + center_width] = old_terrain[
+                :, old_center_start:old_center_start + center_width
+            ]
+            if old_scan_width == map_width:
+                migrated_terrain[:, :map_width] = old_terrain[:, :map_width]
+                copied_plan_width = min(old_plan_width, self.alg.actor_critic.terrain_plan_dim)
+                if copied_plan_width:
+                    old_plan_start = old_scan_width + center_width
+                    new_plan_start = map_width + center_width
+                    migrated_terrain[:, new_plan_start:new_plan_start + copied_plan_width] = old_terrain[
+                        :, old_plan_start:old_plan_start + copied_plan_width
+                    ]
+                new_plan_start = map_width + center_width + copied_plan_width
+                migrated_terrain[:, new_plan_start:] = 0.0
+            adapted[terrain_key] = migrated_terrain
+        for name, value in checkpoint_state.items():
+            if name not in {key, terrain_key} and value.shape != current_state[name].shape:
+                raise ValueError(f"Cannot migrate non-input parameter {name}: {value.shape} -> {current_state[name].shape}")
         return adapted
 
     @staticmethod
@@ -412,7 +489,10 @@ class HIMOnPolicyRunner:
 
         def policy(obs: torch.Tensor):
             with torch.inference_mode():
-                return self.alg.actor_critic.act_inference(obs.to(device))
+                if self.alg.actor_critic.terrain_encoder is None:
+                    return self.alg.actor_critic.act_inference(obs.to(device))
+                critic_obs = self._get_critic_observations().to(device)
+                return self.alg.actor_critic.act_inference(obs.to(device), critic_obs)
 
         return policy
 
@@ -424,8 +504,9 @@ class HIMOnPolicyRunner:
 
     def _clamp_exploration_std(self):
         """把探索噪声限制在配置范围内，避免恢复训练时 std 漂移过大。"""
-        min_std = getattr(self.cfg, "training_start_min_std", None)
-        max_std = getattr(self.cfg, "training_start_max_std", None)
+        # Runner 配置由 train.py 的 to_dict() 传入，需按字典读取边界。
+        min_std = self.cfg.get("training_start_min_std")
+        max_std = self.cfg.get("training_start_max_std")
         if min_std is None and max_std is None:
             return
         with torch.no_grad():
@@ -526,6 +607,9 @@ class HIMOnPolicyRunner:
                 mean_swap_loss,
                 mean_entropy_loss,
             ) = self.alg.update()
+            # PPO 优化器会在本轮更新后修改 std；立即施加任务边界，保证日志和保存的检查点
+            # 与下一轮实际采样使用的探索噪声一致。
+            self._clamp_exploration_std()
             learn_time = time.time() - learn_start
 
             self._log(

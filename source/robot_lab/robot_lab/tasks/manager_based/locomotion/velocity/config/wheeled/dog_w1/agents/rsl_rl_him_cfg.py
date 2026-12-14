@@ -5,6 +5,9 @@ from isaaclab.utils import configclass
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, RslRlPpoAlgorithmCfg
 
 
+from ..stones_layout import STONE_XY
+
+
 @configclass
 class RslRlHimActorCriticCfg(RslRlPpoActorCriticCfg):
     class_name = "HIMActorCritic"
@@ -28,10 +31,23 @@ class RslRlHimActorCriticCfg(RslRlPpoActorCriticCfg):
 
 
 @configclass
+class RslRlDogW1StonesActorCriticCfg(RslRlHimActorCriticCfg):
+    terrain_scan_term_name = "local_elevation"
+    terrain_centers_term_name = "stone_centers"
+    terrain_plan_term_name = "foot_plan"
+    terrain_map_shape = (32, 20)
+    terrain_center_count = len(STONE_XY)
+    terrain_plan_dim = 13
+    terrain_latent_dim = 32
+
+
+@configclass
 class RslRlHimPPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
     estimator_learning_rate = 1.0e-3
     estimator_velocity_loss_coef = 1.0
     estimator_swap_loss_coef = 0.1
+    min_learning_rate = 1.0e-5
+    max_learning_rate = 2.0e-3
 
 
 @configclass
@@ -63,6 +79,31 @@ class ATDogDogW1RoughHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
         desired_kl=0.01,
         max_grad_norm=1.0,
     )
+
+
+@configclass
+class ATDogDogW1StonesHIMRunnerCfg(ATDogDogW1RoughHIMRunnerCfg):
+    max_iterations = 20000
+    experiment_name = "atdog_dog_w1_stones_map_teacher"
+    training_start_min_std = 0.05
+    training_start_max_std = 0.15
+    policy = RslRlDogW1StonesActorCriticCfg(
+        init_noise_std=0.15,
+        actor_obs_normalization=False,
+        critic_obs_normalization=False,
+        actor_hidden_dims=[512, 256, 128],
+        critic_hidden_dims=[512, 256, 128],
+        activation="elu",
+    )
+
+    def __post_init__(self):
+        super().__post_init__()
+        # 过桩需要长视野：回合约 15 s，gamma=0.99 时终点回报几乎传不回起步动作。
+        self.num_steps_per_env = 32
+        self.algorithm.gamma = 0.995
+        self.algorithm.lam = 0.97
+        self.algorithm.entropy_coef = 0.001
+        self.algorithm.use_clipped_value_loss = False
 
 
 @configclass
@@ -235,3 +276,18 @@ class ATDogDogW1WallHIMRunnerCfg(ATDogDogW1FlatHIMRunnerCfg):
         self.algorithm.entropy_coef = 0.003
         self.experiment_name = "atdog_dog_w1_wall_him"
         self.max_iterations = 10000
+
+
+@configclass
+class ATDogDogW1StonesFlatHIMRunnerCfg(ATDogDogW1StonesHIMRunnerCfg):
+    experiment_name = "atdog_dog_w1_stones_flat_teacher"
+
+
+@configclass
+class ATDogDogW1GapHIMRunnerCfg(ATDogDogW1StonesHIMRunnerCfg):
+    experiment_name = "atdog_dog_w1_gap_teacher"
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.policy.terrain_center_count = 0
+        self.policy.terrain_plan_dim = 0

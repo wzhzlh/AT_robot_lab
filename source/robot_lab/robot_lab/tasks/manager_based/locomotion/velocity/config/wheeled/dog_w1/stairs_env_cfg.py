@@ -24,34 +24,28 @@ from .phase_observations import DogW1Phase
 from .observations import dog_w1_joint_pos_scale, dog_w1_joint_vel_scale, joint_pos_rel_without_wheel
 from .rewards import PhaseContactReward, PhaseSwingClearance, standing_contact, lateral_velocity_error, wheel_ground_slip, stationary_wheel_velocity
 from .actions import DogW1WheelVelocityActionCfg
-from .commands import DogW1VelocityCommand
+from .stairs_motion import WheelStairsCommand, WheelStairsMotion
 
 DOG_STAIRS_TERRAIN_CFG = terrain_gen.TerrainGeneratorCfg(
     size=(8.0, 8.0),
     border_width=20.0,
-    num_rows=10,
+    num_rows=8,
     num_cols=20,
     horizontal_scale=0.1,
     vertical_scale=0.005,
     slope_threshold=0.75,
     use_cache=False,
+    curriculum=True,
     sub_terrains={
         "stairs": terrain_gen.MeshInvertedPyramidStairsTerrainCfg(
-            proportion=1.0,
-            step_height_range=(0.05, 0.6),#(最初0.07-0.13)
+            proportion=0.7,
+            step_height_range=(0.04, 0.18),
             step_width=0.30,
             platform_width=3.0,
             border_width=1.0,
             holes=False,
         ),
-        "stairs2": terrain_gen.MeshPyramidStairsTerrainCfg(
-            proportion=1.0,
-            step_height_range=(0.05, 0.6),
-            step_width=0.30,
-            platform_width=3.0,
-            border_width=1.0,
-            holes=False,
-        ),
+        "flat": terrain_gen.MeshPlaneTerrainCfg(proportion=0.3),
     },
 )
 
@@ -124,7 +118,7 @@ def stairs_configure_task_reward_values(cfg):
     rewards.lin_vel_z_l2.weight = -10.0  # 抑制机身 z 向跳动
     rewards.ang_vel_xy_l2.weight = -3.0  # 抑制 roll/pitch 角速度，减少点头与侧翻
     rewards.flat_orientation_l2.weight = -30.0  # 机身偏离水平越强，惩罚越大（防止前低后高）
-    rewards.base_height_l2.weight = -500.0  # 强高度跟踪，目标 0.36m
+    rewards.base_height_l2.weight = -100.0  # 上阶允许机身相对支撑面起伏
     rewards.base_height_l2.params["target_height"] = 0.36
     rewards.base_height_l2.params["asset_cfg"].body_names = [cfg.base_link_name]
     rewards.body_lin_acc_l2.weight = -0.0002  # 轻微抑制机身线加速度抖动
@@ -133,7 +127,7 @@ def stairs_configure_task_reward_values(cfg):
     # --- 能耗与平滑：腿关节保留摆动幅度，轮关节只做轻约束 ---
     rewards.joint_torques_l2.weight = -1e-6  # 腿力矩成本，量级极小以免压制摆动
     rewards.joint_torques_l2.params["asset_cfg"].joint_names = cfg.leg_joint_names
-    rewards.joint_torques_wheel_l2.weight = -0.1  # 轮力矩成本，避免空转烧电机
+    rewards.joint_torques_wheel_l2.weight = -0.015  # 轮力矩成本，避免空转烧电机
     rewards.joint_torques_wheel_l2.params["asset_cfg"].joint_names = cfg.wheel_joint_names
     rewards.joint_vel_l2.weight = 0.0  # 腿速惩罚关闭，摆腿需要快速响应
     rewards.joint_vel_l2.params["asset_cfg"].joint_names = cfg.leg_joint_names
@@ -153,7 +147,7 @@ def stairs_configure_task_reward_values(cfg):
     # --- 站立与姿态正则 ---
     rewards.stand_still.weight = -10.0  # 零命令时惩罚腿部无谓动作
     rewards.stand_still.params["asset_cfg"].joint_names = cfg.leg_joint_names
-    rewards.joint_pos_penalty.weight = -10.0  # 强约束关节回到默认姿态附近
+    rewards.joint_pos_penalty.weight = -1.5  # 强约束关节回到默认姿态附近
     rewards.joint_pos_penalty.params["asset_cfg"].joint_names = cfg.leg_joint_names
     rewards.wheel_vel_penalty.weight = 0.0  # 通用轮速惩罚关闭，交给零命令专用项
     rewards.wheel_vel_penalty.params["sensor_cfg"].body_names = [cfg.foot_link_name]
@@ -215,7 +209,7 @@ def stairs_configure_dog_w1_phase_swing_reward(cfg):
     phase_params = cfg.observations.policy.phase.params
     cfg.rewards.phase_swing_clearance = RewTerm(
         func=PhaseSwingClearance,
-        weight=-2000.0,  # 摆动相高度误差惩罚，权重大保证抬轮干净
+        weight=-0.0,  # 摆动相高度误差惩罚，权重大保证抬轮干净
         params={
             "asset_cfg": SceneEntityCfg(
                 "robot", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
@@ -359,7 +353,18 @@ class ATDogDogW1StairsEnvCfg(LocomotionVelocityRoughEnvCfg):
         # ------------------------------Observations------------------------------
         stairs_configure_observations(self)
 
-        self.commands.base_velocity.class_type = DogW1VelocityCommand
+        self.phase_only_when_stepping = True
+        self.episode_length_s = 5.0
+        self.scene.terrain.max_init_terrain_level = 0
+        self.curriculum.terrain_levels.func = mdp.terrain_levels_stairs
+        self.commands.base_velocity = mdp.StairsVelocityCommandCfg(
+            class_type=WheelStairsCommand, asset_name="robot", resampling_time_range=(6., 6.),
+            rel_standing_envs=0., rel_heading_envs=0., heading_command=False, debug_vis=False,
+            ranges=mdp.StairsVelocityCommandCfg.Ranges(
+                lin_vel_x=(-.75, .75), lin_vel_y=(-.5, .5), ang_vel_z=(-1.1, 1.1)),
+            stair_speed_range=(.52, .68), lateral_ratio=0., success_distance=2.1,
+            min_height_change=.07,
+        )
         for key in ("command_name", "translation_threshold", "yaw_threshold"):
             setattr(self.actions.joint_vel, key, self.observations.policy.phase.params[key])
 
@@ -376,7 +381,7 @@ class ATDogDogW1StairsEnvCfg(LocomotionVelocityRoughEnvCfg):
         self.events.randomize_reset_base.params = {
             "pose_range": {
                 "x": (-0.03, 0.03), "y": (-0.03, 0.03), "z": (0.0, 0.02),
-                "roll": (-0.8, 0.8), "pitch": (-0.8, 0.8), "yaw": (-0.1, 0.1),
+                "roll": (-0.12, 0.12), "pitch": (-0.12, 0.12), "yaw": (-0.1, 0.1),
             },
             "velocity_range": {
                 "x": (0.0, 0.0), "y": (0.0, 0.0), "z": (0.0, 0.0),
@@ -400,6 +405,9 @@ class ATDogDogW1StairsEnvCfg(LocomotionVelocityRoughEnvCfg):
         # ------------------------------Rewards------------------------------
         # 奖励权重在本文件对应的 *_configure_task_reward_values 中逐项标注
         stairs_configure_rewards(self)
+        self.rewards.feet_contact.params.update(lateral_gait_threshold=.05, reward_rolling_support=False)
+        self.rewards.feet_slide.params["wheel_radius"] = .0765
+        self.rewards.stairs_motion = RewTerm(func=WheelStairsMotion, weight=18.)
 
         # If the weight of rewards is 0, set rewards to None
         if self.__class__.__name__ == "ATDogDogW1StairsEnvCfg":
@@ -407,7 +415,7 @@ class ATDogDogW1StairsEnvCfg(LocomotionVelocityRoughEnvCfg):
 
         # ------------------------------Terminations------------------------------
         # self.terminations.illegal_contact.params["sensor_cfg"].body_names = [self.base_link_name, ".*_hip"]
-        self.terminations.illegal_contact = None
+        self.terminations.illegal_contact.params["sensor_cfg"].body_names = [self.base_link_name]
 
         # ------------------------------Curriculums------------------------------
         # self.curriculum.command_levels.params["range_multiplier"] = (0.2, 1.0)

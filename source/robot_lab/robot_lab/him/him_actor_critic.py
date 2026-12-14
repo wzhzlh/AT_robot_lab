@@ -32,6 +32,13 @@ class HIMActorCritic(nn.Module):
         estimator_vel_slice: tuple[int, int] | None = None,
         estimator_target_slices: tuple[tuple[int, int], ...] | None = None,
         actor_current_frame: str = "first",
+        terrain_scan_slice: tuple[int, int] | None = None,
+        terrain_centers_slice: tuple[int, int] | None = None,
+        terrain_plan_slice: tuple[int, int] | None = None,
+        terrain_latent_dim: int = 32,
+        terrain_map_shape: tuple[int, int] = (32, 20),
+        terrain_center_count: int = 6,
+        terrain_plan_dim: int = 12,
         **_: object,
     ):
         super().__init__()
@@ -63,8 +70,32 @@ class HIMActorCritic(nn.Module):
                 raise ValueError(f"Invalid {name}={obs_slice} for critic observation dim {upper}.")
         self.num_velocity_features = self.vel_slice[1] - self.vel_slice[0]
         self.num_latent = int(estimator_encoder_hidden_dims[-1])
-
         activation_layer = get_activation(activation)
+        self.terrain_scan_slice = None if terrain_scan_slice is None else tuple(terrain_scan_slice)
+        self.terrain_centers_slice = None if terrain_centers_slice is None else tuple(terrain_centers_slice)
+        self.terrain_plan_slice = None if terrain_plan_slice is None else tuple(terrain_plan_slice)
+        self.terrain_latent_dim = int(terrain_latent_dim) if self.terrain_scan_slice is not None else 0
+        self.terrain_plan_dim = int(terrain_plan_dim) if self.terrain_scan_slice is not None else 0
+        if self.terrain_scan_slice is not None:
+            start, stop = self.terrain_scan_slice
+            if (not (0 <= start < stop <= num_critic_obs)
+                    or self.terrain_centers_slice is None or self.terrain_plan_slice is None):
+                raise ValueError(f"Invalid terrain_scan_slice={self.terrain_scan_slice} for critic dim {num_critic_obs}.")
+            self.terrain_map_shape = tuple(terrain_map_shape)
+            self.terrain_center_count = terrain_center_count
+            scan_dim = stop - start
+            center_start, center_stop = self.terrain_centers_slice
+            plan_start, plan_stop = self.terrain_plan_slice
+            if (scan_dim != self.terrain_map_shape[0] * self.terrain_map_shape[1]
+                    or center_stop - center_start != terrain_center_count * 3
+                    or plan_stop - plan_start != self.terrain_plan_dim):
+                raise ValueError("教师观测宽度必须符合局部高程、桩中心和足端计划的配置。")
+            self.terrain_encoder = nn.Sequential(
+                nn.Linear(scan_dim + terrain_center_count * 3 + self.terrain_plan_dim, 128), activation_layer,
+                nn.Linear(128, self.terrain_latent_dim), activation_layer,
+            )
+        else:
+            self.terrain_encoder = None
 
         self.estimator = HIMEstimator(
             temporal_steps=self.history_size,
@@ -81,7 +112,7 @@ class HIMActorCritic(nn.Module):
         )
 
         actor_layers: list[nn.Module] = []
-        actor_input_dim = num_one_step_obs + self.num_velocity_features + self.num_latent
+        actor_input_dim = num_one_step_obs + self.num_velocity_features + self.num_latent + self.terrain_latent_dim
         actor_layers.extend([nn.Linear(actor_input_dim, actor_hidden_dims[0]), activation_layer])
         for idx, hidden_dim in enumerate(actor_hidden_dims):
             if idx == len(actor_hidden_dims) - 1:
@@ -98,6 +129,9 @@ class HIMActorCritic(nn.Module):
             else:
                 critic_layers.extend([nn.Linear(hidden_dim, critic_hidden_dims[idx + 1]), activation_layer])
         self.critic = nn.Sequential(*critic_layers)
+        self.register_buffer("value_mean", torch.zeros(1))
+        self.register_buffer("value_var", torch.ones(1))
+        self.register_buffer("value_count", torch.tensor(1.0e-4))
 
         self.std = nn.Parameter(init_noise_std * torch.ones(num_actions))
         self.distribution: Normal | None = None
@@ -124,23 +158,37 @@ class HIMActorCritic(nn.Module):
     def reset(self, dones: torch.Tensor | None = None):
         del dones
 
-    def update_distribution(self, obs_history: torch.Tensor):
+    def update_distribution(self, obs_history: torch.Tensor, critic_observations: torch.Tensor | None = None):
         with torch.no_grad():
             pred_vel, latent = self.estimator(obs_history)
-        actor_input = torch.cat((self._current_frame(obs_history), pred_vel, latent), dim=-1)
+        actor_input = self._actor_input(obs_history, pred_vel, latent, critic_observations)
         mean = self.actor(actor_input)
         self.distribution = Normal(mean, mean * 0.0 + self.std)
 
-    def act(self, obs_history: torch.Tensor | None = None, **_: object) -> torch.Tensor:
+    def act(self, obs_history: torch.Tensor | None = None,
+            critic_observations: torch.Tensor | None = None, **_: object) -> torch.Tensor:
         if obs_history is None:
             raise ValueError("HIM actor requires observation history.")
-        self.update_distribution(obs_history)
+        self.update_distribution(obs_history, critic_observations)
         return self.distribution.sample()
 
     def act_inference(self, obs_history: torch.Tensor, observations: torch.Tensor | None = None) -> torch.Tensor:
-        del observations
         pred_vel, latent = self.estimator(obs_history)
-        return self.actor(torch.cat((self._current_frame(obs_history), pred_vel, latent), dim=-1))
+        return self.actor(self._actor_input(obs_history, pred_vel, latent, observations))
+
+    def _actor_input(self, obs_history, pred_vel, latent, critic_observations):
+        inputs = [self._current_frame(obs_history), pred_vel, latent]
+        if self.terrain_encoder is not None:
+            if critic_observations is None:
+                raise ValueError("Terrain-aware HIM actor requires critic observations with the teacher scan.")
+            start, stop = self.terrain_scan_slice
+            center_start, center_stop = self.terrain_centers_slice
+            plan_start, plan_stop = self.terrain_plan_slice
+            terrain = torch.cat((critic_observations[:, start:stop],
+                                 critic_observations[:, center_start:center_stop],
+                                 critic_observations[:, plan_start:plan_stop]), dim=-1)
+            inputs.append(self.terrain_encoder(terrain))
+        return torch.cat(inputs, dim=-1)
 
     def _current_frame(self, obs_history: torch.Tensor) -> torch.Tensor:
         if self.actor_current_frame == "last":
@@ -153,7 +201,44 @@ class HIMActorCritic(nn.Module):
         return self.distribution.log_prob(actions).sum(dim=-1)
 
     def evaluate(self, critic_observations: torch.Tensor, **_: object) -> torch.Tensor:
+        return self.unnormalize_value(self.evaluate_normalized(critic_observations))
+
+    def evaluate_normalized(self, critic_observations: torch.Tensor) -> torch.Tensor:
         return self.critic(critic_observations)
 
+    def normalize_value(self, values: torch.Tensor) -> torch.Tensor:
+        return (values - self.value_mean) * torch.rsqrt(self.value_var + 1.0e-8)
+
+    def unnormalize_value(self, values: torch.Tensor) -> torch.Tensor:
+        return values * torch.sqrt(self.value_var + 1.0e-8) + self.value_mean
+
+    @torch.no_grad()
+    def update_value_normalizer(self, returns: torch.Tensor):
+        batch = returns.reshape(-1).float()
+        batch_count = torch.tensor(float(batch.numel()), device=batch.device)
+        batch_mean = batch.mean()
+        batch_var = batch.var(unbiased=False)
+        delta = batch_mean - self.value_mean
+        total = self.value_count + batch_count
+        new_mean = self.value_mean + delta * batch_count / total
+        m_a = self.value_var * self.value_count
+        m_b = batch_var * batch_count
+        m_2 = m_a + m_b + delta.square() * self.value_count * batch_count / total
+        self.value_mean.copy_(new_mean)
+        self.value_var.copy_((m_2 / total).clamp_min(1.0e-6))
+        self.value_count.copy_(total)
+
     def policy_parameters(self):
-        return list(self.actor.parameters()) + list(self.critic.parameters()) + [self.std]
+        params = list(self.actor.parameters()) + list(self.critic.parameters()) + [self.std]
+        if self.terrain_encoder is not None:
+            params += list(self.terrain_encoder.parameters())
+        return params
+
+    def actor_parameters(self):
+        params = list(self.actor.parameters()) + [self.std]
+        if self.terrain_encoder is not None:
+            params.extend(self.terrain_encoder.parameters())
+        return params
+
+    def critic_parameters(self):
+        return list(self.critic.parameters())

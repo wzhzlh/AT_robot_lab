@@ -33,7 +33,7 @@ class _HIMPolicyExporter(torch.nn.Module):
         self.actor_current_frame = getattr(actor_critic, "actor_current_frame", "first")
         self.normalizer = copy.deepcopy(normalizer) if normalizer is not None else None
 
-    def forward(self, obs_history: torch.Tensor):
+    def proprio_features(self, obs_history: torch.Tensor):
         if self.normalizer is not None:
             obs_history = self.normalizer(obs_history)
         parts = self.estimator(obs_history)
@@ -43,29 +43,62 @@ class _HIMPolicyExporter(torch.nn.Module):
             current_frame = obs_history[:, -self.num_one_step_obs :]
         else:
             current_frame = obs_history[:, : self.num_one_step_obs]
-        actor_input = torch.cat((current_frame, pred_vel, latent), dim=-1)
-        return self.actor(actor_input)
+        return torch.cat((current_frame, pred_vel, latent), dim=-1)
+
+    def forward(self, obs_history: torch.Tensor):
+        return self.actor(self.proprio_features(obs_history))
+
+
+class _HIMTerrainExporter(_HIMPolicyExporter):
+    def __init__(self, actor_critic, normalizer=None):
+        super().__init__(actor_critic, normalizer)
+        self.terrain_encoder = copy.deepcopy(actor_critic.terrain_encoder)
+
+    def forward(self, obs_history: torch.Tensor, local_elevation: torch.Tensor,
+                stone_centers: torch.Tensor, foot_plan: torch.Tensor):
+        features = torch.cat((local_elevation.flatten(1), stone_centers.flatten(1), foot_plan.flatten(1)), dim=1)
+        terrain = self.terrain_encoder(features)
+        return self.actor(torch.cat((self.proprio_features(obs_history), terrain), dim=-1))
+
+
+class _HIMLocalMapExporter(_HIMTerrainExporter):
+    def forward(self, obs_history: torch.Tensor, local_elevation: torch.Tensor):
+        terrain = self.terrain_encoder(local_elevation.flatten(1))
+        return self.actor(torch.cat((self.proprio_features(obs_history), terrain), dim=-1))
+
+
+def _policy_exporter(actor_critic, normalizer):
+    cls = _HIMTerrainExporter if getattr(actor_critic, "terrain_encoder", None) is not None else _HIMPolicyExporter
+    if cls is _HIMTerrainExporter and not actor_critic.terrain_center_count and not actor_critic.terrain_plan_dim:
+        cls = _HIMLocalMapExporter
+    return cls(actor_critic, normalizer).cpu().eval()
 
 
 def export_him_policy_as_jit(actor_critic, path: str, filename: str = "policy.pt", normalizer=None):
     os.makedirs(path, exist_ok=True)
-    exporter = _HIMPolicyExporter(actor_critic, normalizer=normalizer).to("cpu")
+    exporter = _policy_exporter(actor_critic, normalizer)
     scripted = torch.jit.script(exporter)
     scripted.save(os.path.join(path, filename))
 
 
 def export_him_policy_as_onnx(actor_critic, path: str, filename: str = "policy.onnx", normalizer=None):
     os.makedirs(path, exist_ok=True)
-    exporter = _HIMPolicyExporter(actor_critic, normalizer=normalizer).to("cpu")
+    exporter = _policy_exporter(actor_critic, normalizer)
     exporter.eval()
     dummy = torch.zeros(1, actor_critic.num_actor_obs, dtype=torch.float32)
+    inputs = dummy
+    input_names = ["obs_history"]
+    if isinstance(exporter, _HIMLocalMapExporter):
+        inputs = (dummy, torch.zeros(1, *actor_critic.terrain_map_shape))
+        input_names.append("local_elevation")
+    elif isinstance(exporter, _HIMTerrainExporter):
+        inputs = (dummy, torch.zeros(1, *actor_critic.terrain_map_shape),
+                  torch.zeros(1, actor_critic.terrain_center_count, 3),
+                  torch.zeros(1, actor_critic.terrain_plan_dim))
+        input_names.extend(["local_elevation", "stone_centers", "foot_plan"])
     torch.onnx.export(
-        exporter,
-        dummy,
-        os.path.join(path, filename),
-        input_names=["obs_history"],
-        output_names=["actions"],
-        opset_version=17,
+        exporter, inputs, os.path.join(path, filename), input_names=input_names,
+        output_names=["actions"], opset_version=17,
     )
 
 
@@ -83,11 +116,25 @@ def _build_him_deployment_metadata(actor_critic, env) -> dict[str, object]:
             else "time_major_current_to_oldest"
         ),
     }
+    if getattr(actor_critic, "terrain_encoder", None) is not None:
+        metadata["terrain_scan"] = {
+            "source": "critic_observations",
+            "slice": list(actor_critic.terrain_scan_slice),
+            "latent_dim": int(actor_critic.terrain_latent_dim),
+            "local_elevation_shape": list(actor_critic.terrain_map_shape),
+            "stone_centers_shape": [actor_critic.terrain_center_count, 3],
+            "foot_plan_dim": int(actor_critic.terrain_plan_dim),
+            "exported_inputs": ["obs_history", "local_elevation", "stone_centers", "foot_plan"],
+        }
+    if "terrain_scan" in metadata and not actor_critic.terrain_center_count and not actor_critic.terrain_plan_dim:
+        metadata["terrain_scan"]["exported_inputs"] = ["obs_history", "local_elevation"]
     if env is None or not hasattr(env, "get_him_deployment_metadata"):
         return metadata
 
     env_metadata = env.get_him_deployment_metadata()
     metadata.update(env_metadata)
+    if "terrain_scan" in metadata:
+        metadata["elevation_contract"] = env.unwrapped.cfg.stones_elevation_contract
 
     expected_actor_obs_dim = int(actor_critic.num_one_step_obs) * int(actor_critic.history_size)
     if int(actor_critic.num_actor_obs) != expected_actor_obs_dim:
@@ -124,7 +171,7 @@ def _build_him_deployment_metadata(actor_critic, env) -> dict[str, object]:
         }
     if unsupported_terms:
         metadata["at_robot_lab_unsupported_terms"] = unsupported_terms
-    if mapped_terms and not unsupported_terms:
+    if mapped_terms and not unsupported_terms and "terrain_scan" not in metadata:
         metadata["recommended_at_robot_lab_history"] = {
             "num_observations": int(env_metadata["one_step_obs_dim"]),
             "policy_input_dim": int(env_metadata["actor_obs_dim"]),

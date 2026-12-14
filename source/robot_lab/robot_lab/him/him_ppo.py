@@ -25,6 +25,8 @@ class HIMPPO:
         value_loss_coef: float = 1.0,
         entropy_coef: float = 0.0,
         learning_rate: float = 1e-3,
+        min_learning_rate: float = 1e-5,
+        max_learning_rate: float = 2e-3,
         estimator_learning_rate: float | None = None,
         estimator_velocity_loss_coef: float = 1.0,
         estimator_swap_loss_coef: float = 1.0,
@@ -39,6 +41,8 @@ class HIMPPO:
         self.desired_kl = desired_kl
         self.schedule = schedule
         self.learning_rate = learning_rate
+        self.min_learning_rate = min_learning_rate
+        self.max_learning_rate = max_learning_rate
         self.estimator_learning_rate = estimator_learning_rate
         self.estimator_velocity_loss_coef = estimator_velocity_loss_coef
         self.estimator_swap_loss_coef = estimator_swap_loss_coef
@@ -71,7 +75,7 @@ class HIMPPO:
         )
 
     def act(self, obs: torch.Tensor, critic_obs: torch.Tensor) -> torch.Tensor:
-        self.transition.actions = self.actor_critic.act(obs).detach()
+        self.transition.actions = self.actor_critic.act(obs, critic_observations=critic_obs).detach()
         self.transition.values = self.actor_critic.evaluate(critic_obs).detach()
         self.transition.actions_log_prob = self.actor_critic.get_actions_log_prob(self.transition.actions).detach()
         self.transition.action_mean = self.actor_critic.action_mean.detach()
@@ -106,6 +110,7 @@ class HIMPPO:
 
     def update(self) -> tuple[float, float, float, float, float]:
         loss_totals = torch.zeros(5, device=self.device, dtype=torch.float64)
+        self.actor_critic.update_value_normalizer(self.storage.returns)
 
         generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         for (
@@ -121,9 +126,9 @@ class HIMPPO:
             old_sigma_batch,
             estimator_valid_batch,
         ) in generator:
-            self.actor_critic.act(obs_batch)
+            self.actor_critic.act(obs_batch, critic_observations=critic_obs_batch)
             actions_log_prob_batch = self.actor_critic.get_actions_log_prob(actions_batch)
-            value_batch = self.actor_critic.evaluate(critic_obs_batch)
+            value_batch = self.actor_critic.evaluate_normalized(critic_obs_batch)
             mu_batch = self.actor_critic.action_mean
             sigma_batch = self.actor_critic.action_std
             entropy_batch = self.actor_critic.entropy
@@ -139,9 +144,9 @@ class HIMPPO:
                     )
                     kl_mean = torch.mean(kl)
                     if kl_mean > self.desired_kl * 2.0:
-                        self.learning_rate = max(1e-5, self.learning_rate / 1.5)
+                        self.learning_rate = max(self.min_learning_rate, self.learning_rate / 1.5)
                     elif 0.0 < kl_mean < self.desired_kl / 2.0:
-                        self.learning_rate = min(1e-2, self.learning_rate * 1.5)
+                        self.learning_rate = min(self.max_learning_rate, self.learning_rate * 1.5)
                     for param_group in self.optimizer.param_groups:
                         param_group["lr"] = self.learning_rate
 
@@ -162,21 +167,24 @@ class HIMPPO:
             )
             surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
 
+            normalized_returns = self.actor_critic.normalize_value(returns_batch)
+            normalized_target_values = self.actor_critic.normalize_value(target_values_batch)
             if self.use_clipped_value_loss:
-                value_clipped = target_values_batch + (value_batch - target_values_batch).clamp(
+                value_clipped = normalized_target_values + (value_batch - normalized_target_values).clamp(
                     -self.clip_param, self.clip_param
                 )
-                value_losses = (value_batch - returns_batch).pow(2)
-                value_losses_clipped = (value_clipped - returns_batch).pow(2)
+                value_losses = (value_batch - normalized_returns).pow(2)
+                value_losses_clipped = (value_clipped - normalized_returns).pow(2)
                 value_loss = torch.max(value_losses, value_losses_clipped).mean()
             else:
-                value_loss = (returns_batch - value_batch).pow(2).mean()
+                value_loss = (normalized_returns - value_batch).pow(2).mean()
 
             entropy_loss = entropy_batch.mean()
             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_loss
             self.optimizer.zero_grad()
             loss.backward()
-            nn.utils.clip_grad_norm_(self.actor_critic.policy_parameters(), self.max_grad_norm)
+            nn.utils.clip_grad_norm_(self.actor_critic.actor_parameters(), self.max_grad_norm)
+            nn.utils.clip_grad_norm_(self.actor_critic.critic_parameters(), self.max_grad_norm)
             self.optimizer.step()
 
             loss_totals += torch.stack((

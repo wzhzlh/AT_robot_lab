@@ -30,6 +30,20 @@ PPO = load("him_ppo").HIMPPO
 
 
 class LossLoggingTests(unittest.TestCase):
+    def test_value_normalizer_round_trips_and_keeps_raw_critic_interface(self):
+        actor = Actor(num_actor_obs=5, num_one_step_obs=5, num_critic_obs=8, num_actions=2,
+                      actor_hidden_dims=(8,), critic_hidden_dims=(8,),
+                      estimator_encoder_hidden_dims=(8, 4), estimator_target_hidden_dims=(8,),
+                      estimator_num_prototypes=4, estimator_vel_slice=(0, 3),
+                      estimator_target_slices=((3, 8),))
+        returns = torch.linspace(100.0, 500.0, 64).reshape(8, 8, 1)
+        actor.update_value_normalizer(returns)
+        normalized = actor.normalize_value(returns)
+        torch.testing.assert_close(actor.unnormalize_value(normalized), returns, rtol=1e-5, atol=1e-4)
+        critic_obs = torch.randn(8, 8)
+        torch.testing.assert_close(actor.evaluate(critic_obs),
+                                   actor.unnormalize_value(actor.evaluate_normalized(critic_obs)))
+
     def test_estimator_tensor_and_float_paths_produce_same_update(self):
         torch.manual_seed(4)
         estimator = Estimator(temporal_steps=1, num_one_step_obs=5, vel_slice=(0, 3),

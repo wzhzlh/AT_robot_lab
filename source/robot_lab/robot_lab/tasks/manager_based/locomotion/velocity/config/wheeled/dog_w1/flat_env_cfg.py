@@ -21,7 +21,7 @@ from robot_lab.tasks.manager_based.locomotion.velocity.velocity_env_cfg import (
 ##
 from robot_lab.assets.atdog import AT_DOG_W1_CFG  # isort: skip
 from .rewards import standing_joint_velocity, standing_posture, standing_base_velocity, zero_command_standing_joint
-from .actions import DogW1WheelVelocityActionCfg
+from .actions import DogW1PlannedJointPositionActionCfg, DogW1WheelVelocityActionCfg
 from .commands import DogW1FlatVelocityCommand, DogW1VelocityCommand
 from .phase_observations import DogW1Phase
 from .observations import dog_w1_joint_pos_scale, dog_w1_joint_vel_scale, joint_pos_rel_without_wheel
@@ -300,7 +300,7 @@ def flat_configure_rewards(cfg):
 class ATDogDogW1ActionsCfg(ActionsCfg):
     """Action specifications for the MDP."""
 
-    joint_pos = mdp.JointPositionActionCfg(
+    joint_pos = DogW1PlannedJointPositionActionCfg(
         asset_name="robot", joint_names=[""], scale=0.25, use_default_offset=True, clip=None, preserve_order=True
     )
 
@@ -449,7 +449,7 @@ class ATDogDogW1FlatEnvCfg(LocomotionVelocityRoughEnvCfg):
         flat_configure_rewards(self)
 
         # If the weight of rewards is 0, set rewards to None
-        if self.__class__.__name__ == "ATDogDogW1FlatEnvCfg":
+        if self.__class__.__name__ in {"ATDogDogW1FlatEnvCfg", "ATDogDogW1StonesFlatEnvCfg"}:
             self.commands.base_velocity.class_type = DogW1FlatVelocityCommand
             self.phase_only_when_stepping = True
             # 停车只发零速度目标，不叠加任何上层保持力矩。
