@@ -24,7 +24,8 @@ from .phase_observations import DogW1Phase
 from .observations import dog_w1_joint_pos_scale, dog_w1_joint_vel_scale, joint_pos_rel_without_wheel
 from .rewards import PhaseContactReward, PhaseSwingClearance, standing_contact, lateral_velocity_error, wheel_ground_slip, stationary_wheel_velocity
 from .actions import DogW1WheelVelocityActionCfg
-from .stairs_motion import WheelStairsCommand, WheelStairsMotion
+from .rewards import standing_base_velocity
+from .stairs_motion import WheelStairsCommand, WheelStairsMotion, wheel_stairs_levels
 
 DOG_STAIRS_TERRAIN_CFG = terrain_gen.TerrainGeneratorCfg(
     size=(8.0, 8.0),
@@ -38,14 +39,14 @@ DOG_STAIRS_TERRAIN_CFG = terrain_gen.TerrainGeneratorCfg(
     curriculum=True,
     sub_terrains={
         "stairs": terrain_gen.MeshInvertedPyramidStairsTerrainCfg(
-            proportion=0.7,
-            step_height_range=(0.04, 0.18),
+            proportion=0.65,
+            step_height_range=(0.13, 0.13),
             step_width=0.30,
             platform_width=3.0,
             border_width=1.0,
             holes=False,
         ),
-        "flat": terrain_gen.MeshPlaneTerrainCfg(proportion=0.3),
+        "flat": terrain_gen.MeshPlaneTerrainCfg(proportion=0.35),
     },
 )
 
@@ -356,7 +357,7 @@ class ATDogDogW1StairsEnvCfg(LocomotionVelocityRoughEnvCfg):
         self.phase_only_when_stepping = True
         self.episode_length_s = 5.0
         self.scene.terrain.max_init_terrain_level = 0
-        self.curriculum.terrain_levels.func = mdp.terrain_levels_stairs
+        self.curriculum.terrain_levels.func = wheel_stairs_levels
         self.commands.base_velocity = mdp.StairsVelocityCommandCfg(
             class_type=WheelStairsCommand, asset_name="robot", resampling_time_range=(6., 6.),
             rel_standing_envs=0., rel_heading_envs=0., heading_command=False, debug_vis=False,
@@ -407,6 +408,10 @@ class ATDogDogW1StairsEnvCfg(LocomotionVelocityRoughEnvCfg):
         stairs_configure_rewards(self)
         self.rewards.feet_contact.params.update(lateral_gait_threshold=.05, reward_rolling_support=False)
         self.rewards.feet_slide.params["wheel_radius"] = .0765
+        self.rewards.standing_base_velocity = RewTerm(
+            func=standing_base_velocity, weight=-10.,
+            params={"command_name": "base_velocity", "asset_cfg": SceneEntityCfg("robot")},
+        )
         self.rewards.stairs_motion = RewTerm(func=WheelStairsMotion, weight=18.)
 
         # If the weight of rewards is 0, set rewards to None

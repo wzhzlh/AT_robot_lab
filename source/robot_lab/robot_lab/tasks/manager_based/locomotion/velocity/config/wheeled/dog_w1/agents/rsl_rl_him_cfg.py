@@ -43,6 +43,7 @@ class RslRlDogW1StonesActorCriticCfg(RslRlHimActorCriticCfg):
 
 @configclass
 class RslRlHimPPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
+    update_value_stats: bool = True
     estimator_learning_rate = 1.0e-3
     estimator_velocity_loss_coef = 1.0
     estimator_swap_loss_coef = 0.1
@@ -153,6 +154,8 @@ class ATDogDogW1StairsHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
         activation="elu",
     )
     algorithm = RslRlHimPPOAlgorithmCfg(
+        # Flat/model_7600.pt 使用原始价值尺度，热启动后保持单位变换。
+        update_value_stats=False,
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
         clip_param=0.2,
@@ -291,3 +294,36 @@ class ATDogDogW1GapHIMRunnerCfg(ATDogDogW1StonesHIMRunnerCfg):
         super().__post_init__()
         self.policy.terrain_center_count = 0
         self.policy.terrain_plan_dim = 0
+
+
+@configclass
+class ATDogDogW1MixedHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
+    class_name = "HIMOnPolicyRunner"
+    num_steps_per_env = 32
+    max_iterations = 20000
+    save_interval = 100
+    experiment_name = "atdog_dog_w1_mixed_him"
+    training_start_min_std = 0.2
+    training_start_max_std = 0.5
+    policy = RslRlHimActorCriticCfg(
+        init_noise_std=0.4,
+        actor_obs_normalization=False,
+        critic_obs_normalization=False,
+        actor_hidden_dims=[512, 256, 128],
+        critic_hidden_dims=[512, 256, 128],
+        activation="elu",
+    )
+    algorithm = RslRlHimPPOAlgorithmCfg(
+        value_loss_coef=1.0,
+        use_clipped_value_loss=True,
+        clip_param=0.2,
+        entropy_coef=0.003,
+        num_learning_epochs=5,
+        num_mini_batches=4,
+        learning_rate=1.0e-3,
+        schedule="adaptive",
+        gamma=0.995,
+        lam=0.97,
+        desired_kl=0.01,
+        max_grad_norm=1.0,
+    )

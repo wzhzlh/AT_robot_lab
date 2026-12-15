@@ -132,3 +132,14 @@ gym.register(
         "rsl_rl_him_cfg_entry_point": f"{agents.__name__}.rsl_rl_him_cfg:ATDogDogW1GapHIMRunnerCfg",
     },
 )
+
+gym.register(
+    id="RobotLab-Isaac-Velocity-Mixed-ATDog-DogW1-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.mixed_env_cfg:ATDogDogW1MixedEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_him_cfg:ATDogDogW1MixedHIMRunnerCfg",
+        "rsl_rl_him_cfg_entry_point": f"{agents.__name__}.rsl_rl_him_cfg:ATDogDogW1MixedHIMRunnerCfg",
+    },
+)

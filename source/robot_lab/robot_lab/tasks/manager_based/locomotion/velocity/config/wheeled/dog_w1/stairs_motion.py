@@ -4,10 +4,46 @@ from isaaclab.managers import ManagerTermBase
 from isaaclab.sensors import RayCaster
 
 from robot_lab.terrain_raycast import raycast_mesh
+from robot_lab.gait import stair_traversal_success
 from robot_lab.tasks.manager_based.locomotion.velocity.mdp.commands import StairsVelocityCommand
 
 
+def wheel_stairs_levels(env, env_ids):
+    """仅在楼梯回合计数，连续成功三次升级，连续未达标两次降级。"""
+    terrain = env.scene.terrain
+    term = env.command_manager.get_term("base_velocity")
+    valid = term._had_translation[env_ids] & term._start_valid[env_ids]
+    failed = env.termination_manager.terminated[env_ids]
+    progress = term.metrics["stair_progress"][env_ids]
+    success = stair_traversal_success(
+        progress, term.metrics["stair_height_change"][env_ids], valid, failed,
+        term.cfg.success_distance, term.cfg.min_height_change,
+    )
+    previous = term.streak[env_ids]
+    streak = torch.where(success, previous.clamp_min(0) + 1, previous.clamp_max(0) - 1)
+    up = valid & (streak >= 3) & (terrain.terrain_levels[env_ids] < terrain.max_terrain_level - 1)
+    down = valid & (failed | (progress < .6) | (streak <= -2))
+    terrain.update_env_origins(env_ids, up, down)
+    term.streak[env_ids] = torch.where(valid & ~up & ~down, streak.clamp_max(3), 0)
+    return terrain.terrain_levels.float().mean()
+
+
 class WheelStairsCommand(StairsVelocityCommand):
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.streak = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        valid = self._had_translation[ids] & self._start_valid[ids]
+        count = valid.sum().clamp_min(1)
+        distance = (self.metrics["stair_progress"][ids] * valid).sum() / count
+        height = (self.metrics["stair_height_change"][ids] * valid).sum() / count
+        metrics = super().reset(env_ids)
+        metrics["stairs_only_distance"] = distance
+        metrics["stairs_only_climb"] = height
+        return metrics
+
     def _resample_command(self, env_ids):
         ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
         # 倒金字塔起点低于零面，平地原点为零。直接读取实际地块，兼容随机回放。
@@ -18,14 +54,21 @@ class WheelStairsCommand(StairsVelocityCommand):
         self.vel_command_b[stairs, 0] = self.vel_command_b[stairs, 0].abs()
         self._travel_direction[stairs, 0] = 1.0
 
-        ids = ids[flat[ids]]
+        # 课程中地形列固定，最后两列专练静止。局部重置不会改变分组。
+        terrain = self._env.scene.terrain
+        cols = terrain.cfg.terrain_generator.num_cols
+        parked = flat & (terrain.terrain_types >= round(.90 * cols))
+        idle_ids = ids[parked[ids]]
+        self.vel_command_b[idle_ids] = 0.
+        self.is_standing_env[idle_ids] = True
+        ids = ids[(flat & ~parked)[ids]]
         mode = torch.rand(len(ids), device=self.device)
         sign = torch.where(torch.rand_like(mode) < .5, -1., 1.)
         speed = sign * (.3 + .45 * torch.rand_like(mode))
-        self.vel_command_b[ids, 0] = speed * (mode < .45)
-        self.vel_command_b[ids, 1] = speed * .65 * ((mode >= .45) & (mode < .70))
-        self.vel_command_b[ids, 2] = speed * 1.4 * ((mode >= .70) & (mode < .95))
-        self.is_standing_env[ids] = mode >= .95
+        self.vel_command_b[ids, 0] = speed * (mode < .50)
+        self.vel_command_b[ids, 1] = speed * .65 * ((mode >= .50) & (mode < .75))
+        self.vel_command_b[ids, 2] = speed * 1.4 * (mode >= .75)
+        self.is_standing_env[ids] = False
 
 
 class WheelStairsMotion(ManagerTermBase):
@@ -39,7 +82,14 @@ class WheelStairsMotion(ManagerTermBase):
         self.wheels, _ = robot.find_joints(env.cfg.wheel_joint_names, preserve_order=True)
         self.legs, _ = robot.find_joints(env.cfg.leg_joint_names, preserve_order=True)
         self.sign = torch.tensor([-1., 1., -1., 1.], device=env.device)
+        self.best_x = torch.zeros(env.num_envs, device=env.device)
+        self.best_z = torch.zeros_like(self.best_x)
         self.mesh_path = env.scene.sensors["height_scanner_base"].cfg.mesh_prim_paths[0]
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self.best_x[ids] = 0.
+        self.best_z[ids] = 0.
 
     def __call__(self, env):
         data = env.scene["robot"].data
@@ -64,10 +114,30 @@ class WheelStairsMotion(ManagerTermBase):
         roll = torch.exp(-((wheel_speed - vx[:, None]) / .35).square()) * contact
         leg_motion = data.joint_vel[:, self.legs].reshape(-1, 4, 3).square().mean(2)
         steady = torch.exp(-leg_motion * .4) * contact
-        reward = torch.where(obstacle, lift * (.25 + .75 * progress[:, None]), steady)
-        reward = reward.mean(1) + roll.mean(1) * progress
+        flat_reward = steady.mean(1) + roll.mean(1) * progress
+        # 用世界系净推进和支撑面爬升计分，避免原地摆动、轮子空转或重复上下同一级刷分。
+        upright = (-data.projected_gravity_b[:, 2]).clamp(0., 1.)
+        stairs = ~env._stair_flat_mask
+        x = (data.root_pos_w[:, 0] - env.scene.env_origins[:, 0]).clamp(0., 3.4)
+        floor = env.scene.sensors["height_scanner_base"].data.ray_hits_w[..., 2].median(1).values
+        z = torch.where(torch.isfinite(floor), floor - env.scene.env_origins[:, 2], 0.).clamp(0., 1.6)
+        supported = stairs & (contact.sum(1) >= 2) & (upright > .8)
+        dx = (x - self.best_x).clamp_min(0.) * supported
+        dz = (z - self.best_z).clamp_min(0.) * supported
+        self.best_x.add_(dx)
+        self.best_z.add_(dz)
+        advance = (dx / (env.step_dt * vx.clamp_min(.2))).clamp_max(1.)
+        climb = (dz / env.step_dt).clamp_max(10.)
+        # 受阻时保留抬轮信号，降低单纯保持姿态和轮速的收益。
+        assist = roll.mean(1) * advance
+        stalled = obstacle.any(1) & (data.root_lin_vel_w[:, 0] < .08)
+        stair_reward = (lift * obstacle).mean(1) + assist + 1.5 * advance + 2. * climb - .8 * stalled
+        reward = torch.where(stairs, stair_reward, flat_reward)
         # 横移、转向时抑制轮子差速，用相位奖励驱动交替抬腿。
         stepping = cmd[:, 1:].abs().amax(1) >= .05
         turn_cost = wheel_speed.square().mean(1).clamp_max(1.)
-        upright = (-data.projected_gravity_b[:, 2]).clamp(0., 1.)
+        # 只约束平地直行与停车，避免以低矮或前后腿错开的姿态维持滚动。
+        error = data.joint_pos[:, self.legs] - data.default_joint_pos[:, self.legs]
+        posture = error.square().mean(1) * env._stair_flat_mask
+        reward -= torch.where(vx.abs() < .05, 3.5, 2.2) * posture
         return torch.where(stepping, -turn_cost, reward * upright)
