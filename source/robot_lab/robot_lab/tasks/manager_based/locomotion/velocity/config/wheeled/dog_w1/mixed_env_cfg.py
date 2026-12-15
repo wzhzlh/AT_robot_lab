@@ -21,14 +21,16 @@ from robot_lab.tasks.manager_based.locomotion.velocity.velocity_env_cfg import (
 )
 
 from .actions import DogW1PlannedJointPositionActionCfg, DogW1WheelVelocityActionCfg
-from .commands import DogW1FlatVelocityCommand
 from .mixed_rewards import (
+    MixedVelocityCommand,
+    mixed_tile_exit,
+    mixed_crossing_progress,
+    mixed_step_wheel_cost,
     WHEEL_GROUND_SENSOR_ORDER,
     mixed_flat_wheel_support,
     mixed_obstacle_wheel_rolling,
     mixed_standing_posture,
     mixed_targeted_leg_lift,
-    mixed_wheel_contact_forces,
     terrain_levels_mixed,
 )
 from .mixed_terrain import DOG_W1_MIXED_TERRAIN_CFG
@@ -79,7 +81,7 @@ class ATDogDogW1MixedPolicyCfg(ObsGroup):
 
 @configclass
 class ATDogDogW1MixedCriticCfg(ObsGroup):
-    """Privileged critic observation: 62-dim proprioception + height_scan + wheel_contact_forces."""
+    """保持 Stairs 的 62 维输入，地形与接触只参与奖励。"""
 
     base_lin_vel = ObservationsCfg.CriticCfg().base_lin_vel
     base_ang_vel = ObservationsCfg.CriticCfg().base_ang_vel
@@ -89,19 +91,6 @@ class ATDogDogW1MixedCriticCfg(ObsGroup):
     joint_vel = ObservationsCfg.CriticCfg().joint_vel
     actions = ObservationsCfg.CriticCfg().actions
     phase = mixed_phase_term()
-    height_scan = ObservationsCfg.CriticCfg().height_scan
-    wheel_contact_forces = ObsTerm(
-        func=mixed_wheel_contact_forces,
-        scale=0.01,
-        clip=(-500.0, 500.0),
-        params={
-            "sensor_cfg": SceneEntityCfg(
-                "contact_forces",
-                body_names=["FR_foot", "FL_foot", "RR_foot", "RL_foot"],
-                preserve_order=True,
-            )
-        },
-    )
     enable_corruption = False
     concatenate_terms = True
 
@@ -191,10 +180,10 @@ def mixed_configure_rewards(cfg):
     rewards.joint_vel_limits.params["asset_cfg"].joint_names = cfg.wheel_joint_names
     rewards.joint_power.weight = -2e-6
     rewards.joint_power.params["asset_cfg"].joint_names = cfg.leg_joint_names
-    rewards.action_rate_l2.weight = -0.8
+    rewards.action_rate_l2.weight = -0.12
 
     # --- 接触安全与防打滑 ---
-    rewards.undesired_contacts.weight = -20.0
+    rewards.undesired_contacts.weight = -24.0
     rewards.undesired_contacts.params["sensor_cfg"].body_names = [f"^(?!.*{cfg.foot_link_name}).*"]
     rewards.contact_forces.weight = -2e-5
     rewards.contact_forces.params["sensor_cfg"].body_names = [cfg.foot_link_name]
@@ -238,7 +227,7 @@ def mixed_configure_rewards(cfg):
     )
     rewards.mixed_flat_wheel_support = RewTerm(
         func=mixed_flat_wheel_support,
-        weight=-20.0,
+        weight=-26.0,
         params={
             "sensor_cfg": SceneEntityCfg("contact_forces", body_names=ordered_feet_fr_first, preserve_order=True),
             "wheel_ground_sensors": WHEEL_GROUND_SENSOR_ORDER,
@@ -249,7 +238,7 @@ def mixed_configure_rewards(cfg):
             "yaw_threshold": phase_params["yaw_threshold"],
         },
     )
-    rewards.wheel_vel_zero_cmd_l2.weight = -60.0
+    rewards.wheel_vel_zero_cmd_l2.weight = -0.5
     rewards.wheel_vel_zero_cmd_l2.func = stationary_wheel_velocity
     rewards.wheel_vel_zero_cmd_l2.params = {
         "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.wheel_joint_names, preserve_order=True),
@@ -301,7 +290,7 @@ def mixed_configure_rewards(cfg):
     }
     rewards.phase_swing_clearance = RewTerm(
         func=PhaseSwingClearance,
-        weight=-35.0,
+        weight=-180.0,
         params={
             "asset_cfg": SceneEntityCfg("robot", body_names=ordered_feet_fl_first, preserve_order=True),
             "command_name": phase_params["command_name"],
@@ -324,23 +313,26 @@ def mixed_configure_rewards(cfg):
     # --- 规则3：遇障针对性抬腿（非全抬） + 过障轮子保持转动辅助 ---
     rewards.mixed_targeted_leg_lift = RewTerm(
         func=mixed_targeted_leg_lift,
-        weight=16.0,
+        weight=23.0,
         params={
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=ordered_feet_fr_first, preserve_order=True),
             "asset_cfg": SceneEntityCfg("robot", body_names=ordered_feet_fr_first, preserve_order=True),
             "wheel_ground_sensors": WHEEL_GROUND_SENSOR_ORDER,
             "command_name": phase_params["command_name"],
             "wheel_radius": 0.0765,
             "relief_threshold": 0.03,
             "max_target_lift": 0.24,
+            "rise_gain": 0.16,
             "translation_threshold": phase_params["translation_threshold"],
             "yaw_threshold": phase_params["yaw_threshold"],
         },
     )
     rewards.mixed_obstacle_wheel_rolling = RewTerm(
         func=mixed_obstacle_wheel_rolling,
-        weight=12.0,
+        weight=16.0,
         params={
             "asset_cfg": SceneEntityCfg("robot"),
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=ordered_feet_fr_first, preserve_order=True),
             "joint_cfg": SceneEntityCfg("robot", joint_names=cfg.wheel_joint_names, preserve_order=True),
             "wheel_ground_sensors": WHEEL_GROUND_SENSOR_ORDER,
             "command_name": phase_params["command_name"],
@@ -352,6 +344,23 @@ def mixed_configure_rewards(cfg):
     )
 
     # 站宽引导
+    rewards.mixed_clear_rolling = RewTerm(
+        func=mixed_obstacle_wheel_rolling, weight=9.0,
+        params={
+            "asset_cfg": SceneEntityCfg("robot"),
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=ordered_feet_fr_first, preserve_order=True),
+            "joint_cfg": SceneEntityCfg("robot", joint_names=cfg.wheel_joint_names, preserve_order=True),
+            "on_obstacle": False,
+        },
+    )
+    rewards.mixed_step_wheel_cost = RewTerm(
+        func=mixed_step_wheel_cost, weight=-16.0,
+        params={"joint_cfg": SceneEntityCfg("robot", joint_names=cfg.wheel_joint_names, preserve_order=True)},
+    )
+    rewards.mixed_crossing_progress = RewTerm(
+        func=mixed_crossing_progress, weight=12.0,
+        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=ordered_feet_fr_first, preserve_order=True)},
+    )
     rewards.feet_distance_y_exp.weight = 10.0
     rewards.feet_distance_y_exp.params = {
         "stance_width": 0.44,
@@ -409,8 +418,8 @@ class ATDogDogW1MixedEnvCfg(LocomotionVelocityRoughEnvCfg):
         for sensor, wheel in zip(self.wheel_ground_sensors, self.wheel_joint_names):
             scanner = self.scene.height_scanner_base.replace(
                 prim_path="{ENV_REGEX_NS}/Robot/" + wheel.removesuffix("_joint"),
-                ray_alignment="world",
-                pattern_cfg=self.scene.height_scanner_base.pattern_cfg.replace(size=(0.16, 0.16), resolution=0.04),
+                ray_alignment="yaw",
+                pattern_cfg=self.scene.height_scanner_base.pattern_cfg.replace(size=(0.32, 0.12), resolution=0.04, ordering="yx"),
                 update_period=self.decimation * self.sim.dt,
             )
             setattr(self.scene, sensor, scanner)
@@ -419,8 +428,13 @@ class ATDogDogW1MixedEnvCfg(LocomotionVelocityRoughEnvCfg):
         mixed_configure_observations(self)
 
         # ------------------------------Commands------------------------------
-        self.commands.base_velocity.class_type = DogW1FlatVelocityCommand
-        self.commands.base_velocity.rel_standing_envs = 0.15
+        self.commands.base_velocity.class_type = MixedVelocityCommand
+        self.commands.base_velocity.rel_standing_envs = 0.10
+        self.commands.base_velocity.heading_command = False
+        self.commands.base_velocity.rel_heading_envs = 0.0
+        self.commands.base_velocity.resampling_time_range = (17.0, 17.0)
+        self.commands.base_velocity.debug_vis = False
+        self.terminations.tile_exit = DoneTerm(func=mixed_tile_exit, time_out=True)
         for key in ("command_name", "translation_threshold", "yaw_threshold"):
             setattr(self.actions.joint_vel, key, self.observations.policy.phase.params[key])
 

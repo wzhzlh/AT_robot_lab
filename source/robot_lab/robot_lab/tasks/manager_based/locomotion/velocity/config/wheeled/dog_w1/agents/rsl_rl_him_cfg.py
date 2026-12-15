@@ -46,6 +46,7 @@ class RslRlHimPPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
     estimator_learning_rate = 1.0e-3
     estimator_velocity_loss_coef = 1.0
     estimator_swap_loss_coef = 0.1
+    update_value_stats = True
     min_learning_rate = 1.0e-5
     max_learning_rate = 2.0e-3
 
@@ -129,6 +130,41 @@ class ATDogDogW1SlopeHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
         num_learning_epochs=5,
         num_mini_batches=4,
         learning_rate=1.0e-3,
+        schedule="adaptive",
+        gamma=0.99,
+        lam=0.95,
+        desired_kl=0.01,
+        max_grad_norm=1.0,
+    )
+
+
+@configclass
+class ATDogDogW1MixedHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
+    class_name = "HIMOnPolicyRunner"
+    num_steps_per_env = 24
+    max_iterations = 4000
+    save_interval = 100
+    experiment_name = "atdog_dog_w1_mixed_him"
+    policy = RslRlHimActorCriticCfg(
+        init_noise_std=1.0,
+        actor_obs_normalization=False,
+        critic_obs_normalization=False,
+        actor_hidden_dims=[512, 256, 128],
+        critic_hidden_dims=[512, 256, 128],
+        activation="elu",
+    )
+    algorithm = RslRlHimPPOAlgorithmCfg(
+        value_loss_coef=1.0,
+        use_clipped_value_loss=True,
+        clip_param=0.2,
+        entropy_coef=0.004,
+        num_learning_epochs=5,
+        num_mini_batches=4,
+        learning_rate=1.0e-4,
+        min_learning_rate=1.0e-4,
+        max_learning_rate=2.0e-4,
+        # Stairs 权重使用原始回报尺度，保持价值网络输出语义。
+        update_value_stats=False,
         schedule="adaptive",
         gamma=0.99,
         lam=0.95,

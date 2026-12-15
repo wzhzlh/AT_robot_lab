@@ -142,12 +142,12 @@ DOG_W1_MIXED_TERRAIN_CFG = terrain_gen.TerrainGeneratorCfg(
     sub_terrains={
         "flat": terrain_gen.MeshPlaneTerrainCfg(proportion=0.15),
         "slope": terrain_gen.HfPyramidSlopedTerrainCfg(
-            proportion=0.15,
+            proportion=0.10,
             platform_width=1.5,
             slope_range=(0.0, 0.36),
         ),
         "sand": terrain_gen.MeshRepeatedBoxesTerrainCfg(
-            proportion=0.15,
+            proportion=0.10,
             platform_width=1.5,
             object_params_start=terrain_gen.MeshRepeatedBoxesTerrainCfg.ObjectCfg(
                 num_objects=12,
@@ -167,7 +167,7 @@ DOG_W1_MIXED_TERRAIN_CFG = terrain_gen.TerrainGeneratorCfg(
             rel_height_noise=(0.8, 1.0),
         ),
         "stairs": terrain_gen.MeshInvertedPyramidStairsTerrainCfg(
-            proportion=0.20,
+            proportion=0.25,
             step_height_range=(0.04, 0.18),
             step_width=0.30,
             platform_width=3.0,
@@ -175,7 +175,7 @@ DOG_W1_MIXED_TERRAIN_CFG = terrain_gen.TerrainGeneratorCfg(
             holes=False,
         ),
         "tires": MeshMixedTireArrayTerrainCfg(
-            proportion=0.15,
+            proportion=0.20,
             min_height=0.06,
             max_height=TIRE_HEIGHT,
         ),

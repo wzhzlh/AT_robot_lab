@@ -35,9 +35,11 @@ class HIMPPO:
         schedule: str = "fixed",
         desired_kl: float = 0.01,
         device: str = "cpu",
+        update_value_stats: bool = True,
         **_: object,
     ):
         self.device = device
+        self.update_value_stats = update_value_stats
         self.desired_kl = desired_kl
         self.schedule = schedule
         self.learning_rate = learning_rate
@@ -110,7 +112,8 @@ class HIMPPO:
 
     def update(self) -> tuple[float, float, float, float, float]:
         loss_totals = torch.zeros(5, device=self.device, dtype=torch.float64)
-        self.actor_critic.update_value_normalizer(self.storage.returns)
+        if self.update_value_stats:
+            self.actor_critic.update_value_normalizer(self.storage.returns)
 
         generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         for (

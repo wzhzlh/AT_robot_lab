@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import torch
 
+from .commands import DogW1VelocityCommand
 from .phase_observations import moving_command
 from .rewards import FOOT_ORDER, stepping_command
 
@@ -24,22 +25,23 @@ def wheel_obstacle_relief(
 
     Returns:
         relief: (N, 4) local height range (max - min) under each wheel.
-        obstacle_mask: (N, 4) bool mask where relief > relief_threshold.
+        obstacle_mask: (N, 4) 相邻采样点高差超过阈值的轮子。
         local_floor_z: (N, 4) minimum hit z under each wheel.
         local_peak_z: (N, 4) maximum hit z under each wheel.
     """
-    floors = []
-    peaks = []
-    for name in wheel_ground_sensors:
-        hits_z = env.scene.sensors[name].data.ray_hits_w[..., 2]
-        finite = torch.isfinite(hits_z)
-        safe_z = torch.where(finite, hits_z, env.scene.env_origins[:, 2:3])
-        floors.append(safe_z.min(dim=1).values)
-        peaks.append(safe_z.max(dim=1).values)
-    local_floor_z = torch.stack(floors, dim=1)
-    local_peak_z = torch.stack(peaks, dim=1)
-    relief = (local_peak_z - local_floor_z).clamp_min(0.0)
-    obstacle_mask = relief > relief_threshold
+    # 同一步的四个奖励共用一次计算。相邻射线的高度突变可区分连续坡面和台阶。
+    key = (env.common_step_counter, wheel_ground_sensors, relief_threshold)
+    cached = getattr(env, "_mixed_relief", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    z = torch.stack([env.scene.sensors[n].data.ray_hits_w[..., 2] for n in wheel_ground_sensors], dim=1)
+    z = torch.where(torch.isfinite(z), z, env.scene.env_origins[:, None, 2:3])
+    local_floor_z, local_peak_z = torch.aminmax(z, dim=2)
+    relief = local_peak_z - local_floor_z
+    grid = z.reshape(env.num_envs, 4, 9, 4)
+    jump = torch.maximum(grid.diff(dim=2).abs().amax((2, 3)), grid.diff(dim=3).abs().amax((2, 3)))
+    obstacle_mask = jump > relief_threshold
+    env._mixed_relief = (key, (relief, obstacle_mask, local_floor_z, local_peak_z))
     return relief, obstacle_mask, local_floor_z, local_peak_z
 
 
@@ -105,11 +107,13 @@ def mixed_flat_wheel_support(
 def mixed_targeted_leg_lift(
     env,
     asset_cfg,
+    sensor_cfg,
     wheel_ground_sensors: tuple[str, ...] = WHEEL_GROUND_SENSOR_ORDER,
     command_name: str = "base_velocity",
     wheel_radius: float = 0.0765,
     relief_threshold: float = 0.03,
     max_target_lift: float = 0.24,
+    rise_gain: float = 0.16,
     translation_threshold: float = 0.05,
     yaw_threshold: float = 0.05,
 ) -> torch.Tensor:
@@ -120,21 +124,35 @@ def mixed_targeted_leg_lift(
 
     asset = env.scene[asset_cfg.name]
     wheel_bottom_z = asset.data.body_pos_w[:, asset_cfg.body_ids, 2] - wheel_radius
-    target_z = local_floor_z + relief.clamp(max=max_target_lift) + 0.02
-    lift_score = torch.exp(-((wheel_bottom_z - target_z) / 0.06).square())
-
-    # 只对真正遇障的那只/那侧轮子计分，未遇障的腿不得分也不鼓励抬起
-    active_count = obstacle_mask.float().sum(dim=1).clamp_min(1.0)
-    reward = (lift_score * obstacle_mask.float()).sum(dim=1) / active_count
-    has_obstacle = obstacle_mask.any(dim=1)
+    target = relief.clamp(max=max_target_lift) + 0.025
+    height = wheel_bottom_z - local_floor_z
+    # 接地轮停在台阶顶面时不算摆腿。未达到目标时也提供连续反馈。
+    airborne = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] <= 0.
+    reached = (height / target).clamp(0., 1.)
+    clearance = torch.exp(-((height - target) / .055).square())
+    lift_score = reached * (.35 + .65 * clearance)
+    # 被障碍挡住时，仅在轮子实际向上运动且尚未到达目标时给少量起抬分。
+    vz = asset.data.body_lin_vel_w[:, asset_cfg.body_ids, 2]
+    rising = (vz / .45).clamp(0., 1.) * (1. - reached)
+    active = obstacle_mask & airborne
+    count = obstacle_mask.float().sum(1).clamp_min(1.)
     upright = (-asset.data.projected_gravity_b[:, 2]).clamp(0.0, 0.7) / 0.7
-    return reward * has_obstacle * moving * upright
+    progress = (asset.data.root_lin_vel_b[:, 0] * command[:, 0].sign() / command[:, 0].abs().clamp_min(.2)).clamp(0., 1.)
+    straight = moving & ~stepping_command(command, .05, yaw_threshold)
+    # 轮子顶住障碍时，侧面接触尚未消失。允许有支撑的起抬先得少量反馈。
+    supported = (~airborne).sum(1) >= 2
+    swing = lift_score * active * progress[:, None]
+    onset = rising * obstacle_mask * (height > -.01)
+    score = swing + rise_gain * onset
+    return score.sum(1) / count * straight * upright * supported
 
 
 def mixed_obstacle_wheel_rolling(
     env,
     asset_cfg,
     joint_cfg,
+    sensor_cfg,
+    on_obstacle: bool = True,
     wheel_ground_sensors: tuple[str, ...] = WHEEL_GROUND_SENSOR_ORDER,
     command_name: str = "base_velocity",
     wheel_radius: float = 0.0765,
@@ -152,39 +170,106 @@ def mixed_obstacle_wheel_rolling(
     data = env.scene[asset_cfg.name].data
     wheel_vel = data.joint_vel[:, joint_cfg.joint_ids]
     # 轮速线速度与前进指令方向一致时给予正向奖励，鼓励轮子辅助爬坡/翻墙/越轮胎
-    cmd_sign = torch.sign(vx_cmd)[:, None]
-    target_wheel_speed = (vx_cmd.abs() / wheel_radius).clamp_min(2.0)[:, None]
-    rolling_ratio = (wheel_vel * cmd_sign / target_wheel_speed).clamp(0.0, 1.2)
-    upright = (-data.projected_gravity_b[:, 2]).clamp(0.0, 0.7) / 0.7
-    return rolling_ratio.mean(dim=1) * has_obstacle * forward_moving * upright
+    speed = wheel_vel * wheel_radius * wheel_vel.new_tensor([-1., 1., -1., 1.])
+    contact = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] > 0.
+    progress = (data.root_lin_vel_b[:, 0] * vx_cmd.sign() / vx_cmd.abs().clamp_min(.2)).clamp(0., 1.)
+    match = torch.exp(-((speed - vx_cmd[:, None]) / .30).square())
+    # 轮子静止、反转或空转都不能靠机身惯性取得满分。
+    drive = (speed * vx_cmd.sign()[:, None] / vx_cmd.abs().clamp_min(.2)[:, None]).clamp(0., 1.)
+    straight = forward_moving & ~stepping_command(command, .05, yaw_threshold)
+    # 遇障轮离地时不要求它继续驱动。未遇障轮缺失接触仍扣分，至少两轮支撑。
+    contribution = match * contact * drive
+    if on_obstacle:
+        expected = (contact | ~obstacle_mask).sum(1).clamp_min(2)
+        roll = contribution.sum(1) / expected * (contact.sum(1) >= 2) * progress
+    else:
+        roll = contribution.mean(1) * progress
+    return roll * straight * (has_obstacle == on_obstacle)
 
 
-def mixed_wheel_contact_forces(env, sensor_cfg) -> torch.Tensor:
-    """Privileged critic observation: contact force norm on the 4 wheels."""
-    sensor = env.scene.sensors[sensor_cfg.name]
-    forces = sensor.data.net_forces_w[:, sensor_cfg.body_ids]
-    return torch.linalg.vector_norm(forces, dim=-1)
+def mixed_step_wheel_cost(env, joint_cfg, command_name="base_velocity", wheel_radius=.0765):
+    """横移与转向抑制差速。复合指令允许四轮共同提供纵向速度。"""
+    command = env.command_manager.get_command(command_name)
+    vel = env.scene[joint_cfg.name].data.joint_vel[:, joint_cfg.joint_ids]
+    speed = vel * wheel_radius * vel.new_tensor([-1., 1., -1., 1.])
+    error = speed - command[:, :1]
+    cost = error.square().mean(1) + .5 * speed.var(1, unbiased=False)
+    return cost.clamp_max(1.) * stepping_command(command, .05, .05)
 
 
-def terrain_levels_mixed(env, env_ids: Sequence[int]) -> torch.Tensor:
-    """Curriculum for mixed terrains based on commanded distance traveled."""
+def mixed_crossing_progress(env, sensor_cfg, command_name="base_velocity"):
+    """仅在障碍附近奖励沿初始指令方向新走过的距离，往复移动不重复得分。"""
+    term = env.command_manager.get_term(command_name)
+    cmd = env.command_manager.get_command(command_name)
+    delta = env.scene["robot"].data.root_pos_w[:, :2] - env.scene.env_origins[:, :2]
+    yaw = term.start_heading
+    distance = (delta[:, 0] * yaw.cos() + delta[:, 1] * yaw.sin()) * cmd[:, 0].sign()
+    gain = (distance - term.best_distance).clamp_min(0.)
+    term.best_distance.copy_(torch.maximum(distance, term.best_distance))
+    straight = (cmd[:, 0].abs() > .05) & ~stepping_command(cmd, .05, .05)
+    obstacle = wheel_obstacle_relief(env)[1].any(1)
+    contact = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] > 0.
+    supported = contact.sum(1) >= 2
+    return (gain / (env.step_dt * cmd[:, 0].abs().clamp_min(.2))).clamp_max(1.) * straight * obstacle * supported
+
+
+class MixedVelocityCommand(DogW1VelocityCommand):
+    """静止 10%，其余按直行、横移、转向、复合运动分配。"""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.start_step = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.best_distance = torch.zeros(self.num_envs, device=self.device)
+        self.start_heading = torch.zeros(self.num_envs, device=self.device)
+
+    def _resample_command(self, env_ids):
+        super()._resample_command(env_ids)
+        ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
+        self.best_distance[ids] = 0.
+        self.start_step[ids] = self._env.common_step_counter
+        self.start_heading[ids] = self.robot.data.heading_w[ids]
+        mode, sign, unit = torch.rand(3, len(ids), device=self.device)
+        direction = torch.where(sign < .5, -1., 1.)
+        vx = (.35 + .55 * unit) * torch.where(sign < .2, -1., 1.)
+        lateral = direction * (.20 + .40 * unit)
+        turn = direction * (.35 + .65 * unit)
+        self.vel_command_b[ids, 0] = torch.where(mode < .60, vx, torch.where(mode >= .90, .45, 0.))
+        self.vel_command_b[ids, 1] = lateral * ((mode >= .60) & (mode < .75))
+        self.vel_command_b[ids, 2] = turn * (mode >= .75)
+
+
+def mixed_tile_exit(env):
+    delta = env.scene["robot"].data.root_pos_w[:, :2] - env.scene.env_origins[:, :2]
+    return delta.abs().amax(1) >= 3.45
+
+
+def terrain_levels_mixed(env, env_ids: Sequence[int]):
     terrain = env.scene.terrain
-    asset = env.scene["robot"]
-    command = env.command_manager.get_command("base_velocity")
-
-    distance = torch.linalg.vector_norm(
-        asset.data.root_pos_w[env_ids, :2] - env.scene.env_origins[env_ids, :2], dim=1
-    )
-    cmd_speed = torch.linalg.vector_norm(command[env_ids, :2], dim=1)
-    expected_distance = (cmd_speed * env.max_episode_length_s).clamp_min(1.5)
-
+    cmd = env.command_manager.get_command("base_velocity")[env_ids]
+    delta = env.scene["robot"].data.root_pos_w[env_ids, :2] - env.scene.env_origins[env_ids, :2]
+    distance = delta.abs().amax(1)
+    # 只用直线穿越回合评估，转向、静止和随机截短的首回合不因位移小降级。
+    straight = (cmd[:, 0].abs() > .05) & ~stepping_command(cmd, .05, .05)
     failed = env.termination_manager.terminated[env_ids]
-    move_up = ~failed & (distance > expected_distance * 0.65)
-    move_down = failed | (distance < expected_distance * 0.35)
-    # 静止命令环境不降级
-    stationary = cmd_speed < 0.05
-    move_up = move_up & ~stationary
-    move_down = move_down & ~stationary
-
-    terrain.update_env_origins(env_ids, move_up, move_down)
-    return terrain.terrain_levels.float().mean()
+    term = env.command_manager.get_term("base_velocity")
+    yaw = term.start_heading[env_ids]
+    progress = (delta[:, 0] * yaw.cos() + delta[:, 1] * yaw.sin()) * cmd[:, 0].sign()
+    complete = (env.common_step_counter - term.start_step[env_ids]) >= env.max_episode_length - 1
+    up = straight & ~failed & (distance >= 3.45) & (progress >= 3.)
+    down = straight & (failed | (complete & (progress < 2.9)))
+    terrain.update_env_origins(env_ids, up, down)
+    levels = terrain.terrain_levels.float()
+    result = {"mean": levels.mean()}
+    cfg = terrain.cfg.terrain_generator
+    col = terrain.terrain_types.float() / cfg.num_cols + .001
+    start = 0.
+    for name, sub in cfg.sub_terrains.items():
+        end = start + sub.proportion
+        mask = (col >= start) & (col < end)
+        result[name] = (levels * mask).sum() / mask.sum().clamp_min(1)
+        if name != "flat":
+            attempts = (straight & (failed | complete | (distance >= 3.45))) & mask[env_ids]
+            result[name + "_passes"] = (up & attempts).float().sum()
+            result[name + "_attempts"] = attempts.float().sum()
+        start = end
+    return result
