@@ -952,4 +952,11 @@
     <axis
       xyz="0 0 1" />
   </joint>
+  <!-- MID-360 几何中心，倒装后 X 向前、Y 向右、Z 向下。 -->
+  <link name="mid360"/>
+  <joint name="base_to_mid360" type="fixed">
+    <parent link="base"/>
+    <child link="mid360"/>
+    <origin xyz="0.15 0 0.20" rpy="3.141592653589793 0 0"/>
+  </joint>
 </robot>

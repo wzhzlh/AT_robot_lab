@@ -25,7 +25,8 @@ class StonesPlanner:
         # 前轮进入下一桩前，同侧后轮接替当前桩后沿，避免长时间单侧支撑。
         self.knots = torch.tensor([
             [[.32, .44, .575, .74], [.80, .93, .878, 1.34], [1.40, 1.53, 1.478, 1.94], [2., 2.13, 2.078, 2.54]],
-            [[.46, .60, .575, 1.04], [1.10, 1.23, 1.178, 1.64], [1.70, 1.83, 1.778, 2.24], [2.30, 2.43, 2.378, 2.84]],
+            # 右前轮登台后留在平台近端，避免右后轮换步时支撑三角形过于靠前。
+            [[.46, .60, .575, 1.04], [1.10, 1.23, 1.178, 1.64], [1.70, 1.83, 1.778, 2.24], [2.30, 2.43, 2.378, 2.64]],
             [[.62, .75, .54, .722], [1.25, 1.38, .87, 1.322], [1.85, 1.98, 1.47, 1.922], [2.45, 2.58, 2.07, 2.54]],
             [[.95, 1.08, .55, 1.022], [1.55, 1.68, 1.17, 1.622], [2.15, 2.28, 1.77, 2.222], [2.71, 2.84, 2.37, 2.62]],
         ], device=device)
@@ -33,7 +34,7 @@ class StonesPlanner:
         self.side = torch.tensor([1., -1., 1., -1.], device=device)
         self.first = torch.tensor([.55, .55, .04, .04], device=device)
         self.last = torch.tensor([3.26, 3.26, 2.79, 2.79], device=device)
-        self.curve = torch.tensor([.40, .20, .12, .0], device=device)
+        self.curve = torch.tensor([.40, .20, .22, .0], device=device)
         self.centers = torch.tensor(STONE_XY, device=device)
         self.targets = torch.stack((self.knots[..., 3], self.side[:, None].expand(-1, 4) * .20), -1)
 
@@ -51,5 +52,9 @@ class StonesPlanner:
         takeoff = torch.where(index == 4, self.last, takeoff)
         begin = torch.where(index == 4, STOP_X, begin)
         u = (x - previous) / (begin - previous)
-        roll = anchor + (takeoff - anchor) * u - torch.where(index == 4, self.curve * u * (1 - u), 0.)
+        # 后轮在桩顶先慢后快，保持对侧后轮摆动时的支撑跨度。
+        # 中点最多落后线性轨迹 3.5 cm，系数小于最短轮程 14.8 cm，始终向前滚动。
+        rear_on_stone = (self.rows >= 2) & (index > 0) & (index < 4)
+        curve = torch.where(index == 4, self.curve, .14 * rear_on_stone)
+        roll = anchor + (takeoff - anchor) * u - curve * u * (1 - u)
         return torch.where(x < begin, roll, torch.where(index == 4, self.last, swing)), lift, index

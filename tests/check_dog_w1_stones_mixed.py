@@ -1,4 +1,4 @@
-"""检查教师任务中 70% 梅花桩组与 30% 隔离平地组的初始化和指令。"""
+"""检查教师任务中 65% 梅花桩组与 35% 隔离平地组的初始化和指令。"""
 import argparse
 from isaaclab.app import AppLauncher
 
@@ -17,7 +17,7 @@ from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.act
 def main():
     task = "RobotLab-Isaac-Velocity-Stones-ATDog-DogW1-v0"
     cfg = load_cfg_from_registry(task, "env_cfg_entry_point")
-    cfg.scene.num_envs = 64
+    cfg.scene.num_envs = 100
     cfg.sim.device = args.device
     cfg.commands.base_velocity.debug_vis = False
     print("创建混合任务环境", flush=True)
@@ -39,7 +39,7 @@ def main():
         flat = cmd.flat
         print("平地分组", int(flat.sum()), flush=True)
         stones = ~flat
-        assert int(flat.sum()) == round(0.30 * raw.num_envs)
+        assert int(flat.sum()) == round(0.35 * raw.num_envs)
         print("stone xyz", local[stones][:3].tolist(), "flat xyz", local[flat][:3].tolist(), flush=True)
         assert ((local[stones, 0] >= 0.27) & (local[stones, 0] <= 0.32)).all()
         assert (local[stones, 1].abs() <= 0.03).all()

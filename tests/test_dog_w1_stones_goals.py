@@ -17,6 +17,15 @@ PLATFORM_SIZE = 1.2
 
 
 class StonesGoalTests(unittest.TestCase):
+    def test_front_support_correction_only_during_stance(self):
+        dz = torch.tensor([[0., .002, .006, .015, .015, .015, .10, .10]])
+        vz = torch.tensor([[0., 1., 0., 0., 1., -1., 0., 0.]])
+        lift = torch.zeros_like(dz)
+        lift[0, -1] = .001
+        force = GOAL_MATH.front_support_correction(dz, vz, lift)
+        torch.testing.assert_close(force, torch.tensor([[0., 0., 3., 12., 18., 6., 35., 0.]]))
+
+
     def make_state(self):
         env_xy = torch.tensor([[END_X, 0.0]])
         wheel_xy = torch.tensor([[[2.88, 0.20], [3.32, -0.20],

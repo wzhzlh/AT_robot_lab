@@ -84,7 +84,7 @@ class StrideStudent(nn.Module):
         self.register_buffer("params", params)
         self.register_buffer("ticks", torch.zeros(1, dtype=torch.long))
         self.net = nn.Sequential(
-            nn.Linear(1283 + 96 + 32, 192),
+            nn.Linear(2 * 48 * 48 + 3 + 3 * 48 + 32, 192),
             nn.ELU(),
             nn.Linear(192, 96),
             nn.ELU(),
@@ -93,9 +93,9 @@ class StrideStudent(nn.Module):
 
     def predict(self, grid: torch.Tensor, h: torch.Tensor):
         valid = (grid[:, 1] > 0.5) & torch.isfinite(grid[:, 0])
-        z = torch.where(valid, ((grid[:, 0] + 0.3) * 5).clamp(-1.0, 1.0), 0.0)
+        z = torch.where(valid, ((grid[:, 0] + 0.5) * 5).clamp(-1.0, 1.0), 0.0)
         # 将左右回波分带统计，按名义前进位置提供连续的阶段编码。
-        bands = z.reshape(-1, 32, 4, 5).mean(3)
+        bands = z.reshape(-1, 48, 4, 12).mean(3)
         evidence = torch.cat(
             (bands[:, :, :2].mean(2), bands[:, :, 2:].mean(2), valid.float().mean(2)), 1
         )

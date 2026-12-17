@@ -29,14 +29,18 @@ class GapJumpStudent(_HIMPolicyExporter):
         super().__init__(teacher)
         self.requires_grad_(False)
         self.register_buffer("params", params)
-        self.register_buffer("duration", torch.tensor([7,5,4,4,4,4,5,7]))
-        self.edge = nn.Sequential(nn.Linear(640, 64), nn.ELU(), nn.Linear(64, 1))
+        # 兼容旧教师。首尾阶段靠沟沿触发和回合重置退出。
+        duration = params.new_tensor([7,5,4,4,4,4,5,7], dtype=torch.long)
+        if params.size(0) == 12:
+            duration[1:7] = params[11].long()
+        self.register_buffer("duration", duration)
+        self.edge = nn.Sequential(nn.Linear(48 * 48, 64), nn.ELU(), nn.Linear(64, 1))
 
     @torch.jit.export
     def logits(self, grid: torch.Tensor):
         z = grid[:, 0]
         valid = (grid[:, 1] > .5) & torch.isfinite(z)
-        return self.edge(torch.where(valid, ((z+.38)*4.).clamp(-1.,1.), 0.).flatten(1)).squeeze(1)
+        return self.edge(torch.where(valid, ((z+.58)*4.).clamp(-1.,1.), 0.).flatten(1)).squeeze(1)
 
     def forward(self, history: torch.Tensor, lidar_elevation: torch.Tensor):
         # 轮速目标在阶段内固定。六帧历史足以恢复各段持续步数，无额外时钟输入。
@@ -51,3 +55,9 @@ class GapJumpStudent(_HIMPolicyExporter):
         zeros = torch.zeros_like(features[:, :32])
         act = self.actor(torch.cat((features, zeros), 1))
         return jump_actions(history, act, self.params.expand(history.shape[0], -1, -1), stage)
+
+
+class FlatActor(_HIMPolicyExporter):
+    def forward(self, history: torch.Tensor):
+        features = self.proprio_features(history)
+        return self.actor(torch.cat((features, torch.zeros_like(features[:, :32])), 1))

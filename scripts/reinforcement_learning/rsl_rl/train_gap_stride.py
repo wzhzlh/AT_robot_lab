@@ -18,7 +18,6 @@ parser.add_argument("--evaluate", action="store_true")
 parser.add_argument("--front-epochs", type=int, default=0)
 parser.add_argument("--fit-approach", action="store_true")
 parser.add_argument("--approach", action="store_true")
-parser.add_argument("--pitch", type=float, default=45.0)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 lead = 100 if args.approach else 0
@@ -45,7 +44,7 @@ from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.sto
     StonesLidar,
 )
 from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.stones_layout import (
-    GAP_BOXES,
+    GAP_BOXES, gap_lidar_contract,
 )
 from robot_lab.him import HIMVecEnvWrapper, align_him_critic_observations
 
@@ -191,7 +190,7 @@ if not args.student:
         table[:lead, 44] = torch.arange(lead, device=device) * 0.0036 - 0.82
 if args.student or args.distill:
     lidar = StonesLidar(
-        n, device, raw.step_dt, args.seed + 1000, boxes=GAP_BOXES, pitch_deg=args.pitch
+        n, device, raw.step_dt, args.seed + 1000, boxes=GAP_BOXES
     )
 if args.student:
     student = torch.jit.load(str(args.student), map_location=device).eval()
@@ -474,7 +473,6 @@ try:
             json.dumps(
                 dict(
                     teacher=str(args.resume),
-                    pitch_deg=args.pitch,
                     control_hz=50,
                     steps=426 - start,
                     experimental=True,
@@ -482,7 +480,7 @@ try:
                     supports_stop_command=False,
                     initial_distance_m=0.82 if lead else 0.46,
                     inputs=["history", "lidar_elevation"],
-                    grid=cfg.stones_elevation_contract,
+                    grid=gap_lidar_contract(),
                     reset="reset()",
                     actions=cfg.leg_joint_names + cfg.wheel_joint_names,
                 ),

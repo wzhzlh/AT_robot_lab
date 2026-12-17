@@ -4,27 +4,28 @@ import math
 
 import torch
 
-from .stones_layout import CELL, FLOOR_Z, HEIGHT, LOCAL_MIN, LOCAL_SHAPE, SUPPORTS, lidar_elevation_tensor
+from .stones_layout import (
+    CELL, FLOOR_Z, GRID_HZ, HEIGHT, LIDAR_MIN, LIDAR_SHAPE, LIDAR_XYZ,
+    MEMORY_S, SCAN_HZ, SUPPORTS, lidar_elevation_tensor,
+)
 
-SCAN_HZ = 10
 POINTS_PER_SCAN = 200_000 // SCAN_HZ
-MEMORY_S = 4.0
 CROP_M = 5.0
 
 
 class StonesLidar:
     """从碰撞场景生成点云，按位姿配准到环境局部坐标，再裁剪到机身航向系。
 
-    雷达位于 base 原点，默认同向，可绕 y 轴下倾。采样为独立随机角度，不复现厂商非重复扫描图样。
+    倒装雷达跟随机身完整姿态运动，输出以雷达中心为原点的重力对齐高程图。采样为独立随机角度，不复现厂商非重复扫描图样。
     建图使用仿真位姿，不模拟自遮挡、运动畸变、材质反射或真实里程计误差。
     """
 
-    def __init__(self, batch, device, dt, seed, boxes=None, pitch_deg=0.):
-        self.pitch = math.radians(pitch_deg)
-        self.period = round(1 / (SCAN_HZ * dt))
-        if self.period < 1 or not math.isclose(self.period * dt, 1 / SCAN_HZ, abs_tol=1e-6):
-            raise ValueError("控制周期必须能整分雷达周期")
-        self.ttl = round(MEMORY_S / dt)
+    def __init__(self, batch, device, dt, seed, boxes=None):
+        if not math.isclose(dt, 1 / GRID_HZ, abs_tol=1e-6):
+            raise ValueError("雷达高程图需要 50 Hz 控制周期")
+        self.offset = torch.tensor(LIDAR_XYZ, device=device)
+        self.period = GRID_HZ // SCAN_HZ
+        self.ttl = round(MEMORY_S * GRID_HZ)
         self.generator = torch.Generator(device=device).manual_seed(seed)
         self.boxes = boxes if boxes is not None else (
             (1.55, 0., 8., 0., FLOOR_Z),
@@ -35,7 +36,7 @@ class StonesLidar:
         self.z = torch.zeros(batch, self.width**2, device=device)
         self.stamp = torch.full_like(self.z, -self.ttl, dtype=torch.int32)
         self.rows = torch.arange(batch, device=device)[:, None]
-        axes = [(torch.arange(n, device=device) + .5) * CELL + low for n, low in zip(LOCAL_SHAPE, LOCAL_MIN)]
+        axes = [(torch.arange(n, device=device) + .5) * CELL + low for n, low in zip(LIDAR_SHAPE, LIDAR_MIN)]
         self.x, self.y = torch.stack(torch.meshgrid(*axes, indexing="ij")).flatten(1)
         self.device = device
 
@@ -44,29 +45,29 @@ class StonesLidar:
         iy = (y / CELL).floor().long() % self.width
         return ix * self.width + iy
 
-    def _rays(self, quat):
+    def _rays(self, rot):
         # 随机射线覆盖水平 360°、垂直 -7° 至 52°，角误差采用 0.15° 的近似标准差。
         angles = torch.rand((2, POINTS_PER_SCAN), generator=self.generator, device=self.device)
         angles = angles * angles.new_tensor([[360.], [59.]])
         angles[1] -= 7.
         angles += .15 * torch.randn(angles.shape, generator=self.generator, device=self.device)
         az, el = torch.deg2rad(angles)
-        rays = torch.stack((el.cos() * az.cos(), el.cos() * az.sin(), el.sin()))
-        if self.pitch:
-            c, s = math.cos(self.pitch), math.sin(self.pitch)
-            rx, ry, rz = rays.unbind()
-            rays = torch.stack((c*rx + s*rz, ry, -s*rx + c*rz))
+        # 雷达绕 base X 轴旋转 π，Y 和 Z 同时反向。
+        rays = torch.stack((el.cos() * az.cos(), -el.cos() * az.sin(), -el.sin()))
+        return (rot @ rays).unbind(1)
+
+    def _pose(self, base, quat):
         w, x, y, z = quat.unbind(1)
         rot = torch.stack((
             1 - 2*(y*y+z*z), 2*(x*y-w*z), 2*(x*z+w*y),
             2*(x*y+w*z), 1 - 2*(x*x+z*z), 2*(y*z-w*x),
             2*(x*z-w*y), 2*(y*z+w*x), 1 - 2*(x*x+y*y),
         ), 1).view(-1, 3, 3)
-        return (rot @ rays).unbind(1)
+        return base + rot @ self.offset, rot
 
-    def _scan(self, pos, quat):
+    def _scan(self, pos, rot):
         x, y, z = pos.split(1, dim=1)
-        dx, dy, dz = self._rays(quat)
+        dx, dy, dz = self._rays(rot)
         # 射线与轴对齐盒体求交，最近交点遮挡后方支撑面，包括桩侧壁。
         def inv(component):
             return torch.where(component.abs() < 1e-8, 1e-8, component).reciprocal()
@@ -93,16 +94,62 @@ class StonesLidar:
 
     def update(self, pos, quat, yaw, reset):
         # 每个环境独立清空历史。10 Hz 更新点云，控制步之间仍重新投影已有观测。
+        pos, rot = self._pose(pos, quat)
         self.stamp.masked_fill_(reset.bool().view(-1, 1), -self.ttl)
         if self.tick % self.period == 0:
-            self._scan(pos, quat)
+            self._scan(pos, rot)
         c, s = yaw.cos()[:, None], yaw.sin()[:, None]
-        keys = self._key(pos[:, :1] + c*self.x - s*self.y, pos[:, 1:2] + s*self.x + c*self.y)
+        # 行向前、列向右，保留航向，消除横滚和俯仰。高度相对雷达中心向上为正。
+        keys = self._key(pos[:, :1] + c*self.x + s*self.y, pos[:, 1:2] + s*self.x - c*self.y)
         height = self.z[self.rows, keys] - pos[:, 2:3]
         valid = self.tick - self.stamp[self.rows, keys] < self.ttl
         self.tick += 1
-        return lidar_elevation_tensor(height.view(-1, *LOCAL_SHAPE), valid.view(-1, *LOCAL_SHAPE))
+        return lidar_elevation_tensor(height.view(-1, *LIDAR_SHAPE), valid.view(-1, *LIDAR_SHAPE))
 
     def observe(self, env, reset):
         data = env.scene["robot"].data
         return self.update(data.root_pos_w - env.scene.env_origins, data.root_quat_w, data.heading_w, reset)
+
+
+class StonesLidarMarkers:
+    """将单个环境的学生输入绘制成无碰撞的高程方格。"""
+
+    def __init__(self, env_id):
+        import isaaclab.sim as sim_utils
+        from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
+
+        self.env_id = env_id
+        colors = {"low": (.03, .38, 1.), "middle": (.04, .9, .65), "high": (1., .43, .025)}
+        self.markers = VisualizationMarkers(VisualizationMarkersCfg(
+            prim_path="/Visuals/StonesLidar",
+            markers={
+                name: sim_utils.CuboidCfg(
+                    size=(CELL * .78, CELL * .78, .003),
+                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=color),
+                )
+                for name, color in colors.items()
+            },
+        ))
+
+    def draw(self, sensor, env, grid):
+        i = self.env_id
+        data = env.scene["robot"].data
+        center, _ = sensor._pose(data.root_pos_w[i:i+1], data.root_quat_w[i:i+1])
+        yaw = data.heading_w[i]
+        c, s = yaw.cos(), yaw.sin()
+        height, mask = grid[i].flatten(1)
+        valid = (mask > .5) & height.isfinite()
+        x, y = sensor.x[valid], sensor.y[valid]
+        if not x.numel():
+            self.markers.set_visibility(False)
+            return
+        if not self.markers.is_visible():
+            self.markers.set_visibility(True)
+        # 与建图索引一致，列向右。显示面抬高 2.5 cm，减轻测距噪声造成的遮挡。
+        points = center + torch.stack((c*x + s*y, s*x - c*y, height[valid]), dim=1)
+        z = points[:, 2] - env.scene.env_origins[i, 2] - FLOOR_Z
+        colors = (z > HEIGHT * .25).int() + (z > HEIGHT * .75).int()
+        points[:, 2] += .025
+        quat = torch.zeros((len(x), 4), device=x.device)
+        quat[:, 0], quat[:, 3] = (yaw / 2).cos(), (yaw / 2).sin()
+        self.markers.visualize(points, quat, marker_indices=colors)

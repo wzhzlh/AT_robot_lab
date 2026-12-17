@@ -32,7 +32,7 @@ from robot_lab.him.stones_student import StonesStudent
 from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.stones_lidar import (
     StonesLidar, SCAN_HZ, MEMORY_S, POINTS_PER_SCAN, CROP_M,
 )
-from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.stones_layout import GAP_BOXES
+from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.stones_layout import GAP_BOXES, gap_lidar_contract
 
 
 def train():
@@ -70,10 +70,10 @@ def train():
             metadata = dict(teacher=str(args.teacher.resolve()), seed=args.seed, num_envs=args.num_envs,
                             steps=args.steps, start=start, history_dim=teacher.num_actor_obs,
                             history_order=agent.policy.history_order, inputs=["history", "lidar_elevation"],
-                            actions=teacher.num_actions, terrain="gap", grid=cfg.stones_elevation_contract, sensor="MID-360",
+                            actions=teacher.num_actions, terrain="gap", grid=gap_lidar_contract(), sensor="MID-360",
                             scan_hz=SCAN_HZ, points_per_scan=POINTS_PER_SCAN, memory_s=MEMORY_S,
                             map_radius_m=CROP_M, vertical_fov_deg=[-7, 52], horizontal_fov_deg=360,
-                            mount="base_aligned", requires_stones_controller=False, action_mode="direct_joint_targets_normalized")
+                            requires_stones_controller=False, action_mode="direct_joint_targets_normalized")
             (out / "student.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2))
             history = env.get_observations()
             raw = env.unwrapped

@@ -10,7 +10,8 @@ from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_apply
 
 from .phase_observations import moving_command
-from .stones_planner import CLEARANCE, STOP_X, braking_profile
+from .stones_goal_math import front_support_correction
+from .stones_planner import CLEARANCE, STOP_X, WHEEL_Z, braking_profile
 
 
 class DogW1PlannedJointPositionAction(JointPositionAction):
@@ -39,22 +40,28 @@ class DogW1PlannedJointPositionAction(JointPositionAction):
         self._env.command_manager.get_term("base_velocity").physics_ticks += 1
 
     def teacher_target(self):
-        """仅教师端计算完整位置标签，学生执行不调用逆解。"""
+        """原教师按既有轨迹计算完整位置标签。"""
         cmd = self._env.command_manager.get_term("base_velocity")
         planner = cmd.planner
-        data = self._asset.data
         ref = cmd.reference_x()
         x, speed_ratio = braking_profile(ref)
         px, lift, _ = planner.path(x)
         ahead = planner.path((x + .001).clamp_max(STOP_X))[0]
         vx = (ahead - px) * 1000 * (cmd.speed * speed_ratio)[:, None]
         origins = self._env.scene.env_origins
+        return self.track_wheels(x, px, lift, vx, origins, planner.side, x >= planner.knots[0, 2, 0],
+                                 ref > STOP_X + .47, cmd.flat)
+
+    def track_wheels(self, x, px, lift, vx, origins, side, enable_support, park, bypass, lateral=None,
+                     height_error=None):
+        """共享的足端跟踪器。上层提供各轮参考位置、抬升比例和滚动速度。"""
+        cmd = self._env.command_manager.get_term("base_velocity")
+        data = self._asset.data
         pos = data.root_pos_w - origins
         feet = data.body_pos_w[:, self._feet] - origins[:, None]
         rel = feet - pos[:, None]
         dx = px - x[:, None]
         swing = (lift * 4).clamp_max(1)
-        side = planner.side
         yaw = data.heading_w[:, None]
         gravity = data.projected_gravity_b
         # 摆动时对准世界系落点，支撑时通过髋关节调节机身横移。
@@ -63,6 +70,8 @@ class DogW1PlannedJointPositionAction(JointPositionAction):
             side * .202 + pos[:, 1:2] * (.5 - 1.5 * swing) - swing * dx * yaw,
             -.17 + CLEARANCE * lift - .05 * (dx * gravity[:, :1] + side * .21 * gravity[:, 1:2]),
         ), dim=2)
+        if lateral is not None:
+            goal[:,:,1] += lateral
         quat = data.root_quat_w[:, None].expand(-1, 4, -1)
         error = quat_apply(quat.reshape(-1, 4), goal.reshape(-1, 3)).view_as(rel) - rel
 
@@ -79,6 +88,12 @@ class DogW1PlannedJointPositionAction(JointPositionAction):
         weighted = balance.transpose(1, 2) * (1 - 5 * lift).clamp_min(.001)[..., None]
         inverse = torch.linalg.inv_ex(balance @ weighted + .001 * self._identity)[0]
         load = (weighted @ inverse)[:, :, 0].clamp(0, .65) * 171.
+        # 后轮换桩时对角前轮可能被动卸载。只修正 FL、FR 的支撑段，保留摆动净空。
+        if height_error is None:
+            height_error = feet[:,:,2] - WHEEL_Z
+        load[:, :2] += enable_support[:, None] * front_support_correction(
+            height_error[:, :2], data.body_lin_vel_w[:, self._feet[:2], 2], lift[:, :2]
+        )
         compensation = view.get_gravity_compensation_forces()[:, 6:][:, self._legs]
         torque = compensation - jac[:, :, 2] * load[..., None]
         torque += (dq * 85).clamp(-15, 15) - data.joint_vel[:, self._legs] * .65
@@ -86,12 +101,11 @@ class DogW1PlannedJointPositionAction(JointPositionAction):
         residual = self.processed_actions[:, self._columns] - data.default_joint_pos[:, self._legs]
         planned = data.joint_pos[:, self._legs] + torque / 25.
         planned += self.cfg.planner_support_action_scale * (.15 * torch.tanh(residual / .15))
-        park = ref > STOP_X + .47
         # 在停车后对关节目标取滑动平均，再锁定站姿，避免持续追踪微小接触噪声。
         self._hold = torch.where(park[:, None, None], self._hold, .93 * self._hold + .07 * planned)
         planned = torch.where(park[:, None, None], self._hold, planned)
         target = self.processed_actions.clone()
-        target[:, self._columns] = torch.where(cmd.flat[:, None, None], target[:, self._columns], planned)
+        target[:, self._columns] = torch.where(bypass[:, None, None], target[:, self._columns], planned)
 
 
         # 轮速跟踪轮心轨迹，补偿小腿转动及航向偏差。速度动作项随后按关节名重排。

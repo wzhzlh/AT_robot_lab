@@ -50,15 +50,15 @@ class DrawingTests(unittest.TestCase):
         torch.testing.assert_close(heights[2], torch.full(layout.LOCAL_SHAPE, -.3))
 
     def test_lidar_missing_cells(self):
-        z = torch.zeros(1, 32, 20)
+        z = torch.zeros(1, 48, 48)
         z[0, 0, :3] = torch.tensor([-.34, float("nan"), float("inf")])
         valid = torch.ones_like(z, dtype=torch.bool)
         valid[0, 0, 3] = False
         packed = layout.lidar_elevation_tensor(z, valid)
-        self.assertEqual(packed.shape, (1, 2, 32, 20))
+        self.assertEqual(packed.shape, (1, 2, 48, 48))
         torch.testing.assert_close(packed[0, :, 0, :5], torch.tensor([[-.34, 0, 0, 0, 0], [1, 0, 0, 0, 1]]))
         with self.assertRaises(ValueError):
-            layout.lidar_elevation_tensor(z.transpose(1, 2))
+            layout.lidar_elevation_tensor(z[:, :32, :20])
 
     def test_planner_roll_swing_and_stop(self):
         from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.stones_planner import (
@@ -71,6 +71,16 @@ class DrawingTests(unittest.TestCase):
         self.assertLessEqual(int((lift > 0).sum(1).max()), 1)
         self.assertTrue((lift[index == 4] == 0).all())
         self.assertLess(float(px.diff(dim=0).abs().max()), .007)
+        self.assertGreaterEqual(float(px.diff(dim=0).min()), -1.e-6)
+        # 后轮在桩顶保持向前滚动，中点相对线性插值延后 3.5 cm。
+        for leg in (2, 3):
+            mid = (planner.knots[leg, :-1, 1] + planner.knots[leg, 1:, 0]) / 2
+            linear = (planner.knots[leg, :-1, 3] + planner.knots[leg, 1:, 2]) / 2
+            torch.testing.assert_close(planner.path(mid)[0][:, leg], linear - .035)
+        # 右后轮最后登台时，两前轮都在平台上支撑。
+        front_x, front_lift, _ = planner.path(torch.tensor([2.71, 2.78, 2.84]))
+        self.assertFalse(front_lift[:, :2].any())
+        self.assertTrue((front_x[:, :2] > layout.END_X - layout.PLATFORM_SIZE / 2).all())
         self.assertTrue((index[-1] == 4).all())
         torch.testing.assert_close(px[-1], planner.last)
         self.assertAlmostEqual(float(x[-1]), STOP_X, places=5)

@@ -45,7 +45,9 @@ def export(checkpoint: Path):
     shutil.copyfile(checkpoint, out / "policy.pt")
     # 学生不需要完整场地图或特权观测的切片信息。
     metadata["grid"] = {k: v for k, v in metadata["grid"].items()
-                        if k.startswith("local_") or k in ("cell_size_m", "frame", "cell_sampling", "student_tensor")}
+                        if k.startswith(("local_", "mount_")) or k in (
+                            "grid_hz", "scan_hz", "memory_s", "cell_size_m", "frame", "cell_sampling", "student_tensor"
+                        )}
     teacher = Path(metadata["teacher"])
     config = teacher.parent / "params/env.yaml"
     if config.exists():
@@ -56,6 +58,9 @@ def export(checkpoint: Path):
             raise ValueError("输出宽度和控制器关节数量不一致")
         metadata["action_joint_order"] = order
     policy_meta = teacher.parent / "exported/policy_metadata.json"
+    if metadata.get("terrain") == "gap" and metadata.get("requires_external_skill_switch") is False:
+        policy_meta = Path(metadata["flat"]).parent / "exported/policy_metadata.json"
+        metadata["history_actions"] = "previous_unscaled_student_outputs"
     if metadata.get("active_skill") == "forward_gap_0.36m":
         policy_meta = Path(metadata["flat"]).parent / "exported/policy_metadata.json"
         metadata["history_actions"] = "previous_unscaled_student_outputs"
@@ -66,12 +71,14 @@ def export(checkpoint: Path):
         if layout["num_actor_obs"] == width and layout["history_order"] == metadata["history_order"]:
             metadata["history_length"] = layout["history_length"]
             metadata["policy_terms_per_frame"] = layout["policy_terms"]
-    if metadata.get("proprio_layout") == "stones_motor_feedback_v1":
+    if metadata.get("proprio_layout") in ("stones_motor_feedback_v1", "stones_direct_v1"):
         metadata["policy_terms_per_frame"] = [
             dict(name=name, start=a, stop=b, dim=b-a) for name, a, b in (
                 ("command_progress_m", 0, 1), ("integrated_gyro_z_rad", 1, 2),
                 ("base_ang_vel", 2, 5), ("projected_gravity", 5, 8), ("velocity_commands", 8, 11),
                 ("joint_pos", 11, 27), ("joint_vel", 27, 43), ("actions", 43, 59))]
+    if metadata.get("proprio_layout") == "stones_direct_v1":
+        metadata["policy_terms_per_frame"][:2] = [dict(name="unused_zero", start=0, stop=2, dim=2)]
     metadata.update(checkpoint=checkpoint.name, sha256=hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
                     onnx_max_abs_error=max_error, output="actions", dtype="float32")
     (out / "policy_metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2))

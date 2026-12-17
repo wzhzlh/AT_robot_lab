@@ -14,14 +14,19 @@ class DogW1StonesVelocityCommand(DogW1VelocityCommand):
         super().__init__(cfg, env)
         self.route = torch.tensor(ROUTE, device=self.device)
         self.index = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
-        # 固定 30% 平地组，剩余 70% 梅花桩组，避免每次回合重采样导致任务切换。
-        flat_count = round(0.30 * self.num_envs)
+        # 固定 35% 平地组，剩余 65% 梅花桩组，避免每次回合重采样导致任务切换。
+        flat_count = round(0.35 * self.num_envs)
         self.flat = torch.zeros_like(self.index, dtype=torch.bool)
         self.flat[torch.randperm(self.num_envs, device=self.device)[:flat_count]] = True
         self.finished = torch.zeros_like(self.flat)
         self.reached_this_step = torch.zeros_like(self.flat)
         self.speed = torch.zeros_like(self.vel_command_b[:, 0])
-        self.planner = StonesPlanner(self.device)
+        self.planner = None if getattr(cfg, "joint_teacher", False) else StonesPlanner(self.device)
+        if self.planner is None:
+            from .stones_layout import STONE_XY
+            self.centers = torch.tensor(STONE_XY, device=self.device)
+            self.visited = torch.zeros(self.num_envs, len(STONE_XY), dtype=torch.bool, device=self.device)
+            self.complete_time = torch.full_like(self.speed, float("inf"))
         self.start_x = torch.zeros_like(self.speed)
         self.physics_ticks = torch.zeros_like(self.index)
         self.last_step = -1
@@ -65,6 +70,9 @@ class DogW1StonesVelocityCommand(DogW1VelocityCommand):
                     state["elapsed"][env_ids] = 0
                 elif "elapsed" in state:
                     state["elapsed"][env_ids] = 0
+        if self.planner is None:
+            self.visited[env_ids] = False
+            self.complete_time[env_ids] = float("inf")
         plan = getattr(self._env, "_dog_w1_stone_foot_plan", None)
         if plan is not None:
             plan["fresh"][env_ids] = True
@@ -148,7 +156,7 @@ class DogW1StonesVelocityCommand(DogW1VelocityCommand):
         self.vel_command_b[:, 2] = torch.where(flat, self.vel_command_b[:, 2],
                                                 torch.zeros_like(self.vel_command_b[:, 2]))
         # 前轮登台时后轮仍在桩上，等最后一轮跨过间隙再停车。
-        stone_speed = torch.where(self.finished | (self.reference_x() >= STOP_X), 0.0, self.speed)
+        stone_speed = self.speed if self.planner is None else torch.where(self.finished | (self.reference_x() >= STOP_X), 0.0, self.speed)
         self.vel_command_b[:, 0] = torch.where(flat, self.vel_command_b[:, 0], stone_speed)
         self.vel_command_b[:, 1] = torch.where(flat, self.vel_command_b[:, 1], torch.zeros_like(stone_speed))
 
@@ -180,7 +188,18 @@ def stones_goal_reached(env):
         )
         valid &= ~cmd.flat
         # 仅到达平台不算完成，必须已在六个独立桩顶采到真实接触。
-        valid &= env._dog_w1_stone_foot_plan["visited_stones"].all(dim=1)
+        if cmd.planner is None:
+            # 仅用物理接触评分，不生成参考轨迹或目标轮序。
+            from .stones_layout import STONE_SIZE
+            z = data.body_pos_w[:, wheel_ids, 2] - env.scene.env_origins[:, 2:3]
+            on_top = contacts & ((z - FLOOR_Z - HEIGHT - .0765).abs() < .025)
+            distance = (wheel_xy[:, :, None] - cmd.centers).abs().amax(-1)
+            cmd.visited |= ((distance <= STONE_SIZE / 2) & on_top[:, :, None]).any(1)
+            valid &= cmd.visited.all(1)
+            cmd.complete_time = torch.where(cmd.visited.all(1) & cmd.complete_time.isinf(),
+                                            cmd.physics_ticks * env.physics_dt, cmd.complete_time)
+        else:
+            valid &= env._dog_w1_stone_foot_plan["visited_stones"].all(dim=1)
         cmd.goal_hold_steps, cmd.goal_event, cmd.finished = advance_goal_hold(
             valid, cmd.goal_hold_steps, cmd.finished, env.step_dt,
         )

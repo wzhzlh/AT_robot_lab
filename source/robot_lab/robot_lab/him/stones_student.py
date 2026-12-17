@@ -19,7 +19,7 @@ class StonesStudent(_HIMPolicyExporter):
             nn.Conv2d(2, 16, 3, 2, 1), nn.ELU(),
             nn.Conv2d(16, 32, 3, 2, 1), nn.ELU(),
             nn.Conv2d(32, 32, 3, 2, 1), nn.ELU(), nn.Flatten(),
-            nn.Linear(32 * 4 * 3, 96), nn.ELU(),
+            nn.Linear(32 * 6 * 6, 96), nn.ELU(),
         )
         proprio_dim = self.actor[0].in_features - teacher.terrain_latent_dim
         self.fusion = nn.Sequential(
@@ -31,11 +31,11 @@ class StonesStudent(_HIMPolicyExporter):
         if history.dim() != 2 or history.size(1) != self.history_dim:
             raise ValueError("本体历史形状不匹配")
         if (lidar_elevation.dim() != 4 or lidar_elevation.size(0) != history.size(0)
-                or lidar_elevation.size(1) != 2 or lidar_elevation.size(2) != 32 or lidar_elevation.size(3) != 20):
-            raise ValueError("雷达栅格应为 [B,2,32,20]")
+                or lidar_elevation.size(1) != 2 or lidar_elevation.size(2) != 48 or lidar_elevation.size(3) != 48):
+            raise ValueError("雷达栅格应为 [B,2,48,48]")
         height = lidar_elevation[:, :1]
         valid = (lidar_elevation[:, 1:] > .5) & torch.isfinite(height)
-        centered = torch.where(valid, (height + .35).clamp(-.5, .5) * 5., 0.)
+        centered = torch.where(valid, (height + .55).clamp(-.5, .5) * 5., 0.)
         grid = self.grid(torch.cat((centered, valid.float()), 1))
         proprio = self.proprio_features(history)
         latent = self.fusion(torch.cat((grid, proprio.clamp(-5., 5.)), 1))

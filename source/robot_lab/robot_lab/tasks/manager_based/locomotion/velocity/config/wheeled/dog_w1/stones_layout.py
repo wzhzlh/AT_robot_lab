@@ -24,7 +24,7 @@ SUPPORTS = ((0.0, 0.0, PLATFORM_SIZE), *((x, y, STONE_SIZE) for x, y in STONE_XY
 
 
 def elevation_contract():
-    """供回放导出和雷达建图端读取，尺寸均按 x、y 排列。"""
+    """教师真值高程图的回放导出参数，尺寸均按 x、y 排列。"""
     return {
         "cell_size_m": CELL, "frame": "gravity_aligned_base_yaw_x_forward_y_left_z_up",
         "local_shape_xy": list(LOCAL_SHAPE), "local_min_xy_m": list(LOCAL_MIN),
@@ -33,9 +33,28 @@ def elevation_contract():
         "center_order_xy_m_from_start": [list(xy) for xy in STONE_XY],
         "full_shape_xy": list(FULL_SHAPE), "full_min_xy_m_from_start": list(FULL_MIN),
         "full_z_reference": "floor", "floor_z_m": 0.0, "support_top_z_m": HEIGHT,
+    }
+
+
+# 教师继续使用原来的局部真值图，学生以倒装雷达中心为原点。
+LIDAR_XYZ = (0.15, 0., 0.20)
+LIDAR_SHAPE = (48, 48)
+LIDAR_MIN = (-1.2, -1.2)
+SCAN_HZ = 10
+GRID_HZ = 50
+MEMORY_S = 4.0
+
+
+def lidar_contract():
+    return {
+        "cell_size_m": CELL, "frame": "mid360_yaw", "cell_sampling": "cell_centers",
+        "local_shape_xy": list(LIDAR_SHAPE), "local_min_xy_m": list(LIDAR_MIN),
+        "local_z_reference": "mid360_origin", "local_axes": "x_forward_y_right_height_up",
+        "mount_xyz_m": list(LIDAR_XYZ), "mount_rpy_deg": [180., 0., 0.],
+        "scan_hz": SCAN_HZ, "grid_hz": GRID_HZ, "memory_s": MEMORY_S,
         "student_tensor": {"name": "lidar_elevation", "dtype": "float32",
-                           "shape": ["batch", 2, *LOCAL_SHAPE],
-                           "channels": ["height_m_relative_to_base", "valid_0_or_1"],
+                           "shape": ["batch", 2, *LIDAR_SHAPE],
+                           "channels": ["height_m_relative_to_mid360", "valid_0_or_1"],
                            "unknown": [0.0, 0.0]},
     }
 
@@ -44,8 +63,8 @@ def lidar_elevation_tensor(height_m, valid=None):
     """将已投影到局部栅格的雷达高程及有效掩码封装为学生输入。"""
     import torch
 
-    if height_m.ndim != 3 or tuple(height_m.shape[1:]) != LOCAL_SHAPE:
-        raise ValueError(f"雷达高程应为 [batch, {LOCAL_SHAPE[0]}, {LOCAL_SHAPE[1]}]")
+    if height_m.ndim != 3 or tuple(height_m.shape[1:]) != LIDAR_SHAPE:
+        raise ValueError(f"雷达高程应为 [batch, {LIDAR_SHAPE[0]}, {LIDAR_SHAPE[1]}]")
     height = height_m.to(torch.float32)
     observed = torch.isfinite(height)
     if valid is not None:
@@ -59,3 +78,7 @@ GAP_WIDTH = 0.36
 GAP_DEPTH = 0.40
 GAP_SIZE = 2.0
 GAP_BOXES = tuple((x, 0., GAP_SIZE, 0., GAP_DEPTH) for x in (0., GAP_SIZE + GAP_WIDTH))
+
+
+def gap_lidar_contract():
+    return {**lidar_contract(), "gap_width_m": GAP_WIDTH, "gap_depth_m": GAP_DEPTH}

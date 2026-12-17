@@ -70,7 +70,8 @@ RUN bash -i -c 'source "${HOME}/.bashrc" && \
     export ISAACLAB_PATH=${ISAACLAB_PATH:-/workspace/isaaclab} && \
     ${ISAACLAB_PATH}/isaaclab.sh -p -m pip install "setuptools<82" && \
     ${ISAACLAB_PATH}/isaaclab.sh -p -m pip install --no-build-isolation "flatdict==4.0.1" && \
-    ${ISAACLAB_PATH}/isaaclab.sh --install && \
+    echo "tensordict==0.8.3" > /tmp/robot-lab-constraints.txt && \
+    PIP_CONSTRAINT=/tmp/robot-lab-constraints.txt ${ISAACLAB_PATH}/isaaclab.sh --install && \
     ${ISAACLAB_PATH}/isaaclab.sh -p -c "import flatdict; import isaaclab"'
 
 # Install the robot_lab extension into the same Python environment.
@@ -99,7 +100,8 @@ RUN bash -i -c 'source "${HOME}/.bashrc" && \
     fi && \
     export ISAACLAB_PATH=${ISAACLAB_PATH:-/workspace/isaaclab} && \
     cd ${DOCKER_ISAACLAB_EXTENSION_TEMPLATE_PATH}/source/robot_lab && \
-    ${ISAACLAB_PATH}/isaaclab.sh -p -m pip install -e .'
+    ${ISAACLAB_PATH}/isaaclab.sh -p -m pip install -e . "tensordict==0.8.3" && \
+    ${ISAACLAB_PATH}/isaaclab.sh -p -c "from tensordict import TensorDict; from rsl_rl.env import VecEnv"'
 
 # make working directory as the Isaac Lab directory
 # this is the default directory when the container is run
