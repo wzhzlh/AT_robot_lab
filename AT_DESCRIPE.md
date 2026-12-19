@@ -700,10 +700,9 @@ cd /workspace/isaaclab_extension_template
   --num_envs=10
 
 /workspace/isaaclab/isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/play.py \
-  --task=RobotLab-Isaac-Velocity-Slope-ATDog-Dog2-v0 \
-  --checkpoint=/workspace/isaaclab_extension_template/logs/rsl_rl/atdog_dog2_slope_him/2026-09-12_11-58-40/model_15900.pt \
-  --num_envs=10\
-  --agent=rsl_rl_him_cfg_entry_point 
+  --task=RobotLab-Isaac-Velocity-Stirs-ATDog-Dog_w1-v0 \
+  --checkpoint=/workspace/isaaclab_extension_template/logs/rsl_rl/atdog_dog_w1_stairs_him/2026-12-17_07-28-36_stairs_mixed_v3/model_875.pt 
+  --num_envs=10
 ```
 
 ## 复制导出的模型到宿主机

@@ -141,9 +141,11 @@ class ATDogDogW1SlopeHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
 @configclass
 class ATDogDogW1StairsHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
     class_name = "HIMOnPolicyRunner"
+    training_start_min_std = 0.12
+    training_start_max_std = 0.32
     num_steps_per_env = 24
     max_iterations = 20000
-    save_interval = 100
+    save_interval = 25
     experiment_name = "atdog_dog_w1_stairs_him"
     policy = RslRlHimActorCriticCfg(
         init_noise_std=1.0,
@@ -159,10 +161,12 @@ class ATDogDogW1StairsHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
         clip_param=0.2,
-        entropy_coef=0.01,
+        entropy_coef=0.003,
         num_learning_epochs=5,
         num_mini_batches=4,
-        learning_rate=1.0e-3,
+        learning_rate=5.0e-5,
+        max_learning_rate=1.0e-4,
+        estimator_learning_rate=1.0e-4,
         schedule="adaptive",
         gamma=0.99,
         lam=0.95,

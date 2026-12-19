@@ -8,17 +8,17 @@
     name="base">
     <inertial>
       <origin
-        xyz="-0.0147864691275648 -0.000240843744668318 0.0603881504748062"
+        xyz="-0.00580868955675569 -0.0001997447893310467 0.06679846235601436"
         rpy="0 0 0" />
       <mass
-        value="4.35142849053735" />
+        value="4.79455908508934" />
       <inertia
-        ixx="0.00569038481480016"
-        ixy="1.38350513313261E-07"
-        ixz="2.42618664071E-08"
-        iyy="0.00580527374255646"
-        iyz="6.40892020722427E-10"
-        izz="0.0065828588318927" />
+        ixx="0.00769610458482"
+        ixy="-1.07092442091605E-09"
+        ixz="-3.29824875213935E-07"
+        iyy="0.00657223629495674"
+        iyz="-3.55996835167471E-08"
+        izz="0.00643537440646694" />
     </inertial>
     <visual>
       <origin
@@ -26,7 +26,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://dog_w1/meshes/base_link.STL" />
+          filename="package://dog_w1/meshes/base_link_low.STL" />
       </geometry>
       <material
         name="">
@@ -40,7 +40,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://dog_w1/meshes/base_link.STL" />
+          filename="package://dog_w1/meshes/base_link_low.STL" />
       </geometry>
     </collision>
   </link>
@@ -957,6 +957,6 @@
   <joint name="base_to_mid360" type="fixed">
     <parent link="base"/>
     <child link="mid360"/>
-    <origin xyz="0.15 0 0.20" rpy="3.141592653589793 0 0"/>
+    <origin xyz="0.217 0 0.12949" rpy="3.141592653589793 0 0"/>
   </joint>
 </robot>

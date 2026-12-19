@@ -24,7 +24,7 @@ from .phase_observations import DogW1Phase
 from .observations import dog_w1_joint_pos_scale, dog_w1_joint_vel_scale, joint_pos_rel_without_wheel
 from .rewards import PhaseContactReward, PhaseSwingClearance, standing_contact, lateral_velocity_error, wheel_ground_slip, stationary_wheel_velocity
 from .actions import DogW1WheelVelocityActionCfg
-from .rewards import standing_base_velocity
+from .rewards import standing_base_velocity, zero_command_standing_joint
 from .stairs_motion import WheelStairsCommand, WheelStairsMotion, wheel_stairs_levels
 
 DOG_STAIRS_TERRAIN_CFG = terrain_gen.TerrainGeneratorCfg(
@@ -40,7 +40,7 @@ DOG_STAIRS_TERRAIN_CFG = terrain_gen.TerrainGeneratorCfg(
     sub_terrains={
         "stairs": terrain_gen.MeshInvertedPyramidStairsTerrainCfg(
             proportion=0.65,
-            step_height_range=(0.13, 0.13),
+            step_height_range=(0.04, 0.13),
             step_width=0.30,
             platform_width=3.0,
             border_width=1.0,
@@ -185,7 +185,7 @@ def stairs_configure_task_reward_values(cfg):
     rewards.feet_air_time.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_contact.weight = 15.0  # 相位匹配的支撑/摆动奖励，权重大以稳定步态
     rewards.feet_contact.params["sensor_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_contact_without_cmd.weight = 4.0  # 零命令时鼓励四轮支撑
+    rewards.feet_contact_without_cmd.weight = 10.0  # 零命令时鼓励四轮支撑
     rewards.feet_contact_without_cmd.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_stumble.weight = 0.0  # 绊脚项关闭
     rewards.feet_stumble.params["sensor_cfg"].body_names = [cfg.foot_link_name]
@@ -210,7 +210,7 @@ def stairs_configure_dog_w1_phase_swing_reward(cfg):
     phase_params = cfg.observations.policy.phase.params
     cfg.rewards.phase_swing_clearance = RewTerm(
         func=PhaseSwingClearance,
-        weight=-0.0,  # 摆动相高度误差惩罚，权重大保证抬轮干净
+        weight=-35.0,  # 摆动相高度误差惩罚，权重大保证抬轮干净
         params={
             "asset_cfg": SceneEntityCfg(
                 "robot", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
@@ -226,6 +226,7 @@ def stairs_configure_dog_w1_phase_swing_reward(cfg):
             "contact_smoothing": 0.07,  # 接触判定平滑窗口
             "foot_radius": 0.0765,  # 实测轮半径
             "swing_height": 0.165,  # 摆动相目标离地高度
+            "lateral_gait_threshold": 0.05,
             "turn_height_bonus": 0.03,  # 原地转向时额外抬轮
             "terrain_sensor_cfg": SceneEntityCfg("height_scanner_base"),  # 地形任务用高度扫描器，平地不用
         },
@@ -355,16 +356,16 @@ class ATDogDogW1StairsEnvCfg(LocomotionVelocityRoughEnvCfg):
         stairs_configure_observations(self)
 
         self.phase_only_when_stepping = True
-        self.episode_length_s = 5.0
-        self.scene.terrain.max_init_terrain_level = 0
+        self.episode_length_s = 8.0
+        self.scene.terrain.max_init_terrain_level = 7
         self.curriculum.terrain_levels.func = wheel_stairs_levels
         self.commands.base_velocity = mdp.StairsVelocityCommandCfg(
-            class_type=WheelStairsCommand, asset_name="robot", resampling_time_range=(6., 6.),
+            class_type=WheelStairsCommand, asset_name="robot", resampling_time_range=(9., 9.),
             rel_standing_envs=0., rel_heading_envs=0., heading_command=False, debug_vis=False,
             ranges=mdp.StairsVelocityCommandCfg.Ranges(
                 lin_vel_x=(-.75, .75), lin_vel_y=(-.5, .5), ang_vel_z=(-1.1, 1.1)),
-            stair_speed_range=(.52, .68), lateral_ratio=0., success_distance=2.1,
-            min_height_change=.07,
+            stair_speed_range=(.58, .68), lateral_ratio=0., success_distance=3.25,
+            min_height_change=.20,
         )
         for key in ("command_name", "translation_threshold", "yaw_threshold"):
             setattr(self.actions.joint_vel, key, self.observations.policy.phase.params[key])
@@ -411,6 +412,15 @@ class ATDogDogW1StairsEnvCfg(LocomotionVelocityRoughEnvCfg):
         self.rewards.standing_base_velocity = RewTerm(
             func=standing_base_velocity, weight=-10.,
             params={"command_name": "base_velocity", "asset_cfg": SceneEntityCfg("robot")},
+        )
+        self.rewards.zero_command_standing_joint = RewTerm(
+            func=zero_command_standing_joint, weight=-25.0,
+            params={
+                "command_name": self.observations.policy.phase.params["command_name"],
+                "asset_cfg": SceneEntityCfg("robot", joint_names=self.leg_joint_names),
+                "translation_threshold": self.observations.policy.phase.params["translation_threshold"],
+                "yaw_threshold": self.observations.policy.phase.params["yaw_threshold"],
+            },
         )
         self.rewards.stairs_motion = RewTerm(func=WheelStairsMotion, weight=18.)
 
