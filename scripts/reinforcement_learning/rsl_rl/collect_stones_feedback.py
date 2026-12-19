@@ -21,7 +21,7 @@ from robot_lab.him import HIMOnPolicyRunner, HIMVecEnvWrapper, align_him_critic_
 from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.stones_layout import lidar_contract
 from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.stones_lidar import StonesLidar
 
-task = "RobotLab-Isaac-Velocity-Stones-ATDog-DogW1-v0"
+task = "RobotLab-Isaac-Velocity-StonesLegacy-ATDog-DogW1-v0"
 cfg = load_cfg_from_registry(task, "env_cfg_entry_point")
 agent = load_cfg_from_registry(task, "rsl_rl_him_cfg_entry_point")
 cfg.seed = args.seed

@@ -16,7 +16,7 @@ import robot_lab.tasks  # noqa: F401
 
 
 def main():
-    task = "RobotLab-Isaac-Velocity-Stones-ATDog-DogW1-v0"
+    task = "RobotLab-Isaac-Velocity-StonesLegacy-ATDog-DogW1-v0"
     cfg = load_cfg_from_registry(task, "env_cfg_entry_point")
     cfg.seed = 42
     cfg.sim.device = args.device

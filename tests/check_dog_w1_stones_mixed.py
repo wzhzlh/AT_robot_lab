@@ -15,7 +15,7 @@ from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.act
 
 
 def main():
-    task = "RobotLab-Isaac-Velocity-Stones-ATDog-DogW1-v0"
+    task = "RobotLab-Isaac-Velocity-StonesLegacy-ATDog-DogW1-v0"
     cfg = load_cfg_from_registry(task, "env_cfg_entry_point")
     cfg.scene.num_envs = 100
     cfg.sim.device = args.device

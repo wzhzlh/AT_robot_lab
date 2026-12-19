@@ -331,3 +331,44 @@ class ATDogDogW1MixedHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
         desired_kl=0.01,
         max_grad_norm=1.0,
     )
+
+
+@configclass
+class StonesPPOPolicyCfg(RslRlHimActorCriticCfg):
+    terrain_scan_term_name = "lidar"
+    terrain_map_shape = (96, 64)
+    terrain_channels = 4
+    terrain_centers_term_name = None
+    terrain_center_count = 0
+    terrain_plan_term_name = "single_target"
+    terrain_plan_dim = 8
+    terrain_latent_dim = 136
+
+
+@configclass
+class StonesPPORunnerCfg(ATDogDogW1RoughHIMRunnerCfg):
+    experiment_name = "atdog_dog_w1_stones_ppo"
+    training_start_min_std = 0.15
+    training_start_max_std = 0.35
+    policy = StonesPPOPolicyCfg(
+        init_noise_std=0.25, actor_obs_normalization=False, critic_obs_normalization=False,
+        actor_hidden_dims=[512, 256, 128], critic_hidden_dims=[512, 256, 128], activation="elu",
+    )
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.algorithm.learning_rate = 5e-5
+        self.algorithm.max_learning_rate = 1e-4
+        self.algorithm.gamma = 0.995
+        self.algorithm.lam = 0.97
+        self.algorithm.entropy_coef = 0.003
+        self.algorithm.use_clipped_value_loss = False
+
+
+@configclass
+class FixedStonesRunnerCfg(StonesPPORunnerCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.policy.terrain_centers_term_name = "stone_centers"
+        self.policy.terrain_center_count = 6
+        self.policy.terrain_latent_dim = 128 + 18 + 8

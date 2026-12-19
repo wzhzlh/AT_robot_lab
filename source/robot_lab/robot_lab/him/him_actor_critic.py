@@ -10,6 +10,25 @@ from torch.distributions import Normal
 from .him_estimator import HIMEstimator, get_activation
 
 
+class LidarTargetEncoder(nn.Module):
+    """仅对地图卷积，固定桩顶坐标与单步落点直接传给策略。"""
+
+    def __init__(self, channels, shape, latent, plan):
+        super().__init__()
+        self.plan = plan
+        self.cnn = nn.Sequential(
+            nn.Unflatten(1, (channels, *shape)),
+            nn.Conv2d(channels, 16, 3, 2, 1), nn.ELU(),
+            nn.Conv2d(16, 32, 3, 2, 1), nn.ELU(),
+            nn.Conv2d(32, 64, 3, 2, 1), nn.ELU(),
+            nn.Flatten(), nn.Linear(64 * (shape[0] // 8) * (shape[1] // 8), latent - plan),
+            nn.LayerNorm(latent - plan), nn.ELU(),
+        )
+
+    def forward(self, x):
+        return torch.cat((self.cnn(x[:, :-self.plan]), x[:, -self.plan:]), dim=1)
+
+
 class HIMActorCritic(nn.Module):
     is_recurrent = False
 
@@ -39,6 +58,7 @@ class HIMActorCritic(nn.Module):
         terrain_map_shape: tuple[int, int] = (32, 20),
         terrain_center_count: int = 6,
         terrain_plan_dim: int = 12,
+        terrain_channels: int = 1,
         **_: object,
     ):
         super().__init__()
@@ -86,11 +106,14 @@ class HIMActorCritic(nn.Module):
             scan_dim = stop - start
             center_start, center_stop = self.terrain_centers_slice
             plan_start, plan_stop = self.terrain_plan_slice
-            if (scan_dim != self.terrain_map_shape[0] * self.terrain_map_shape[1]
+            if (scan_dim != terrain_channels * self.terrain_map_shape[0] * self.terrain_map_shape[1]
                     or center_stop - center_start != terrain_center_count * 3
                     or plan_stop - plan_start != self.terrain_plan_dim):
                 raise ValueError("教师观测宽度必须符合局部高程、桩中心和足端计划的配置。")
-            self.terrain_encoder = nn.Sequential(
+            self.terrain_channels = terrain_channels
+            self.terrain_encoder = LidarTargetEncoder(
+                terrain_channels, self.terrain_map_shape, self.terrain_latent_dim, 3 * terrain_center_count + self.terrain_plan_dim
+            ) if terrain_channels > 1 else nn.Sequential(
                 nn.Linear(scan_dim + terrain_center_count * 3 + self.terrain_plan_dim, 128), activation_layer,
                 nn.Linear(128, self.terrain_latent_dim), activation_layer,
             )
@@ -121,6 +144,11 @@ class HIMActorCritic(nn.Module):
                 actor_layers.extend([nn.Linear(hidden_dim, actor_hidden_dims[idx + 1]), activation_layer])
         self.actor = nn.Sequential(*actor_layers)
 
+        self.compact_terrain = terrain_channels > 1
+        if self.compact_terrain:
+            if stop != center_start or center_stop != plan_start or plan_stop != num_critic_obs:
+                raise ValueError("雷达图、桩顶坐标和单步目标必须连续排列在本体观测后")
+            num_critic_obs = start + self.terrain_latent_dim
         critic_layers: list[nn.Module] = []
         critic_layers.extend([nn.Linear(num_critic_obs, critic_hidden_dims[0]), activation_layer])
         for idx, hidden_dim in enumerate(critic_hidden_dims):
@@ -163,7 +191,8 @@ class HIMActorCritic(nn.Module):
             pred_vel, latent = self.estimator(obs_history)
         actor_input = self._actor_input(obs_history, pred_vel, latent, critic_observations)
         mean = self.actor(actor_input)
-        self.distribution = Normal(mean, mean * 0.0 + self.std)
+        sigma = mean * 0.0 + self.std
+        self.distribution = Normal(mean, sigma)
 
     def act(self, obs_history: torch.Tensor | None = None,
             critic_observations: torch.Tensor | None = None, **_: object) -> torch.Tensor:
@@ -204,6 +233,10 @@ class HIMActorCritic(nn.Module):
         return self.unnormalize_value(self.evaluate_normalized(critic_observations))
 
     def evaluate_normalized(self, critic_observations: torch.Tensor) -> torch.Tensor:
+        if self.compact_terrain:
+            start = self.terrain_scan_slice[0]
+            features = self.terrain_encoder(critic_observations[:, start:]).detach()
+            critic_observations = torch.cat((critic_observations[:, :start], features), 1)
         return self.critic(critic_observations)
 
     def normalize_value(self, values: torch.Tensor) -> torch.Tensor:

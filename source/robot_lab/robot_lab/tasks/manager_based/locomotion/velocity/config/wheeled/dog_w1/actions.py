@@ -53,7 +53,7 @@ class DogW1PlannedJointPositionAction(JointPositionAction):
                                  ref > STOP_X + .47, cmd.flat)
 
     def track_wheels(self, x, px, lift, vx, origins, side, enable_support, park, bypass, lateral=None,
-                     height_error=None):
+                     height_error=None, impedance=None):
         """共享的足端跟踪器。上层提供各轮参考位置、抬升比例和滚动速度。"""
         cmd = self._env.command_manager.get_term("base_velocity")
         data = self._asset.data
@@ -68,35 +68,71 @@ class DogW1PlannedJointPositionAction(JointPositionAction):
         goal = torch.stack((
             dx + side * .21 * yaw * swing,
             side * .202 + pos[:, 1:2] * (.5 - 1.5 * swing) - swing * dx * yaw,
-            -.17 + CLEARANCE * lift - .05 * (dx * gravity[:, :1] + side * .21 * gravity[:, 1:2]),
+            -.17 + CLEARANCE * lift + self.cfg.planner_tilt * (dx * gravity[:, :1] + side * .21 * gravity[:, 1:2]),
         ), dim=2)
+        if impedance is not None:
+            # 支撑轮向移重方向的反侧推地，摆动轮保持原图纸目标。
+            goal[:, :, 0] -= (1. - swing)*cmd.shift_x
+            goal[:, :, 1] += (1. - swing)*cmd.shift_y
         if lateral is not None:
             goal[:,:,1] += lateral
         quat = data.root_quat_w[:, None].expand(-1, 4, -1)
         error = quat_apply(quat.reshape(-1, 4), goal.reshape(-1, 3)).view_as(rel) - rel
 
-        # 浮基雅可比前六列对应机身。每轮只取同腿的三个电机，批量做阻尼逆解。
+        # 浮基雅可比前六列对应机身。每轮只取同腿的三个电机。
         view = self._asset.root_physx_view
         columns = (self._legs + 6)[None, :, None].expand(len(x), 4, 3, 3)
         jac = view.get_jacobians()[:, self._feet, :3].gather(3, columns)
         jt = jac.transpose(-1, -2)
-        dq = (jt @ torch.linalg.solve_ex(jac @ jt + .003 * self._identity, error[..., None])[0]).squeeze(-1)
+        if impedance is None:
+            dq = (jt @ torch.linalg.solve_ex(jac @ jt + .003 * self._identity, error[..., None])[0]).squeeze(-1)
+            feedback = dq * 85
+        else:
+            # 轮端虚拟弹簧，经物理引擎提供的雅可比转置映射为关节力矩，不做位置逆解。
+            force = impedance * error
+            feedback = (jt @ force[..., None]).squeeze(-1)
 
         # 分配约 17.4 kg 的整机重量，同时平衡俯仰和侧倾力矩，摆动轮逐步卸载。
         # 前进时将合力作用点放在根坐标前方 25 mm，降低后轮换步时的仰翻风险。
         balance = torch.stack((torch.ones_like(lift), rel[:, :, 0] - .025, rel[:, :, 1]), dim=1)
         weighted = balance.transpose(1, 2) * (1 - 5 * lift).clamp_min(.001)[..., None]
         inverse = torch.linalg.inv_ex(balance @ weighted + .001 * self._identity)[0]
-        load = (weighted @ inverse)[:, :, 0].clamp(0, .65) * 171.
+        tx = (self.cfg.planner_pitch_damping * data.root_ang_vel_b[:, 1]).clamp(-15., 15.)
+        ty = (self.cfg.planner_roll_feedback * gravity[:, 1]).clamp(-15., 15.)
+        wrench = torch.stack((torch.full_like(tx, 171.), tx, ty), dim=1)[..., None]
+        load = (weighted @ inverse @ wrench).squeeze(-1).clamp(0., 111.)
         # 后轮换桩时对角前轮可能被动卸载。只修正 FL、FR 的支撑段，保留摆动净空。
         if height_error is None:
             height_error = feet[:,:,2] - WHEEL_Z
         load[:, :2] += enable_support[:, None] * front_support_correction(
             height_error[:, :2], data.body_lin_vel_w[:, self._feet[:2], 2], lift[:, :2]
         )
+        if impedance is not None:
+            # 支撑轮上行时提前施加向下的阻尼，摆动轮不参与。附加载荷限制在电机可承受范围内。
+            vz = data.body_lin_vel_w[:, self._feet, 2]
+            correction = (cmd.contact_k * (height_error - .001) + cmd.contact_d * vz).clamp(0., 45.)
+            load += (lift == 0.) * correction
+            # 轮端弹簧可能抵消向下的前馈。只给支撑轮补足缺口，并从其余支撑轮按余量分摊。
+            cfg = self._env.cfg
+            stance = (lift == 0.) & (lift.amax(1, keepdim=True) > 0.)
+            # 轨迹已到落点时，轮子仍可能悬空。首次承重后撤去补偿，换步仍需连续确认。
+            requested = cmd.target[:, :4].bool()
+            end = cmd.plan.knots[cmd.plan.index.clamp_max(len(cmd.plan.order) - 1), 1]
+            landing = cmd.plan.active & (x >= end - .001) & (cmd.plan.stable == 0)
+            stance |= landing[:, None] & ~requested
+            if cfg.support_preload > 0.:
+                preload = cfg.support_preload + cfg.front_swing_preload * requested[:, :2].any(1, keepdim=True)
+                deficit = stance * (preload - load + force[:, :, 2]).clamp(0., 55.)
+                spare = stance * (load - force[:, :, 2] - preload).clamp_min(0.)
+                load += deficit - cfg.support_share * deficit.sum(1, keepdim=True) * spare / spare.sum(1, keepdim=True).clamp_min(10.)
+            # 按实测接触力补足摆动期间支撑轮的下压力缺口，避免对角支撑轮瞬时失载。
+            if self.cfg.planner_contact_gain > 0.:
+                meas = self._env.scene["contact_forces"].data.net_forces_w[:, cmd.contacts, 2]
+                load += stance * (self.cfg.planner_contact_min - meas).clamp(0., 40.) * self.cfg.planner_contact_gain
         compensation = view.get_gravity_compensation_forces()[:, 6:][:, self._legs]
         torque = compensation - jac[:, :, 2] * load[..., None]
-        torque += (dq * 85).clamp(-15, 15) - data.joint_vel[:, self._legs] * .65
+        damping = .65 if impedance is None else cmd.joint_damping
+        torque += feedback.clamp(-15, 15) - data.joint_vel[:, self._legs] * damping
         # 通过原有带延迟 PD 电机执行，25 为标称位置增益，保留原力矩饱和及随机化。
         residual = self.processed_actions[:, self._columns] - data.default_joint_pos[:, self._legs]
         planned = data.joint_pos[:, self._legs] + torque / 25.
@@ -123,6 +159,11 @@ class DogW1PlannedJointPositionActionCfg(JointPositionActionCfg):
     planner_single_leg: bool = False
     direct_stones: bool = False
     planner_support_action_scale: float = 0.0
+    planner_tilt: float = -0.05
+    planner_pitch_damping: float = 0.0
+    planner_roll_feedback: float = 0.0
+    planner_contact_min: float = 0.0
+    planner_contact_gain: float = 0.0
 
 
 class DogW1WheelVelocityAction(JointVelocityAction):

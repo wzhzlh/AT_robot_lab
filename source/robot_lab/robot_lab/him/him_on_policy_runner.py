@@ -60,7 +60,7 @@ class HIMOnPolicyRunner:
             plan_name = self.policy_cfg.pop("terrain_plan_term_name")
             plan = self.env.critic_term_slices[plan_name] if self.policy_cfg["terrain_plan_dim"] else slice(scan_slice.stop, scan_slice.stop)
             map_x, map_y = self.policy_cfg["terrain_map_shape"]
-            if (scan_slice.stop - scan_slice.start != map_x * map_y
+            if (scan_slice.stop - scan_slice.start != map_x * map_y * self.policy_cfg.get("terrain_channels", 1)
                     or centers.stop - centers.start != 3 * self.policy_cfg["terrain_center_count"]
                     or plan.stop - plan.start != self.policy_cfg["terrain_plan_dim"]):
                 raise ValueError("教师局部图、桩中心和足端计划输入维度不符合配置。")
@@ -389,6 +389,15 @@ class HIMOnPolicyRunner:
         source, target = checkpoint_state[key], current_state[key]
         old_width = sum(stop - start for start, stop, _ in old.values())
         new_width = sum(stop - start for start, stop, _ in new.values())
+        model = self.alg.actor_critic
+        if getattr(model, "compact_terrain", False):
+            # Flat 热启动仅迁移本体列。新价值头重新适应事件奖励的尺度。
+            start = model.terrain_scan_slice[0]
+            new = {k: v for k, v in new.items() if v[1] <= start}
+            new_width = start + model.terrain_latent_dim
+            for suffix in ("weight", "bias"):
+                head = f"critic.{len(model.critic)-1}.{suffix}"
+                checkpoint_state[head] = current_state[head]
         if source.shape != (target.shape[0], old_width) or target.shape[1] != new_width:
             raise ValueError("Critic first layer does not match checkpoint/current observation contracts")
         adapted = dict(checkpoint_state)
@@ -514,6 +523,8 @@ class HIMOnPolicyRunner:
                 self.alg.actor_critic.std.clamp_(min=min_std)
             if max_std is not None:
                 self.alg.actor_critic.std.clamp_(max=max_std)
+            if hasattr(self, "max_wheel_std"):
+                self.alg.actor_critic.std[-4:].clamp_(max=self.max_wheel_std)
 
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False):
         if self.log_dir is not None and self.writer is None:

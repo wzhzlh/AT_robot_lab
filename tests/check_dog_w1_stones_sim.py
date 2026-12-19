@@ -36,7 +36,7 @@ import robot_lab.tasks  # noqa: F401
 
 
 def evaluate():
-    task = "RobotLab-Isaac-Velocity-Stones-ATDog-DogW1-v0"
+    task = "RobotLab-Isaac-Velocity-StonesLegacy-ATDog-DogW1-v0"
     cfg = load_cfg_from_registry(task, "env_cfg_entry_point")
     agent = load_cfg_from_registry(task, "rsl_rl_him_cfg_entry_point")
     unified = False

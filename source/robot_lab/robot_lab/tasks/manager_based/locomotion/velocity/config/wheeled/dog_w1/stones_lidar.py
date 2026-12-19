@@ -1,4 +1,4 @@
-"""MID-360 的简化首回波模拟与短时高程栅格。仅用于 Isaac Lab 蒸馏和评估。"""
+"""MID-360 的简化首回波模拟与短时高程栅格。供普通 Stones 和历史任务共用。"""
 
 import math
 
@@ -45,12 +45,16 @@ class StonesLidar:
         iy = (y / CELL).floor().long() % self.width
         return ix * self.width + iy
 
+    angle_noise = .15
+    range_noise = .03
+
     def _rays(self, rot):
         # 随机射线覆盖水平 360°、垂直 -7° 至 52°，角误差采用 0.15° 的近似标准差。
         angles = torch.rand((2, POINTS_PER_SCAN), generator=self.generator, device=self.device)
         angles = angles * angles.new_tensor([[360.], [59.]])
         angles[1] -= 7.
-        angles += .15 * torch.randn(angles.shape, generator=self.generator, device=self.device)
+        if self.angle_noise:
+            angles += self.angle_noise * torch.randn(angles.shape, generator=self.generator, device=self.device)
         az, el = torch.deg2rad(angles)
         # 雷达绕 base X 轴旋转 π，Y 和 Z 同时反向。
         rays = torch.stack((el.cos() * az.cos(), -el.cos() * az.sin(), -el.sin()))
@@ -83,12 +87,16 @@ class StonesLidar:
             distance = torch.where((enter >= 0) & (enter <= leave) & (enter < distance), enter, distance)
         valid = (distance >= .1) & (distance <= CROP_M)
         # 近距离量程噪声按 3 cm 标准差近似。仅保留建图半径内的首回波。
-        noise = torch.randn(distance.shape, generator=self.generator, device=self.device)
-        distance = torch.where(valid, distance + .03 * noise, 0.)
+        if self.range_noise:
+            distance += self.range_noise * torch.randn(distance.shape, generator=self.generator, device=self.device)
+        distance = torch.where(valid, distance, 0.)
         keys = self._key(x + distance * dx, y + distance * dy)
         frame = torch.full_like(self.z, -torch.inf)
         frame.scatter_reduce_(1, keys, torch.where(valid, z + distance * dz, -torch.inf), reduce="amax")
         seen = frame.isfinite()
+        self._merge(frame, seen)
+
+    def _merge(self, frame, seen):
         self.z = torch.where(seen, frame, self.z)
         self.stamp.masked_fill_(seen, self.tick)
 

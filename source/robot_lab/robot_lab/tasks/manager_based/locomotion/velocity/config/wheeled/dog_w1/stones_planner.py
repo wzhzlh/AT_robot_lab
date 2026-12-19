@@ -32,6 +32,7 @@ class StonesPlanner:
         ], device=device)
         self.rows = torch.arange(4, device=device)
         self.side = torch.tensor([1., -1., 1., -1.], device=device)
+        self.roll_start = .29
         self.first = torch.tensor([.55, .55, .04, .04], device=device)
         self.last = torch.tensor([3.26, 3.26, 2.79, 2.79], device=device)
         self.curve = torch.tensor([.40, .20, .22, .0], device=device)
@@ -44,7 +45,7 @@ class StonesPlanner:
         begin, end, takeoff, landing = self.knots[self.rows, index.clamp_max(3)].unbind(-1)
         _, previous, _, anchor = self.knots[self.rows, (index - 1).clamp_min(0)].unbind(-1)
         anchor = torch.where(index == 0, self.first, anchor)
-        previous = torch.where(index == 0, .29, previous)
+        previous = torch.where(index == 0, self.roll_start, previous)
         # 登台后只滚动，不能重新进入最后一次摆动。
         phase = ((x - begin) / (end - begin)).clamp(0, 1)
         lift = 16 * phase.square() * (1 - phase).square()

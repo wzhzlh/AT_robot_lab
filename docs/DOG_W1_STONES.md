@@ -1,6 +1,8 @@
+> 普通 Stones 的单步目标 PPO 训练见[当前训练说明](DOG_W1_STONES_LIDAR_PPO.md)。本页保留旧版训练和回放记录，旧模型使用 StonesLegacy。
+
 # DogW1 梅花桩教师训练
 
-Gym 任务名为 `RobotLab-Isaac-Velocity-Stones-ATDog-DogW1-v0`，默认训练器为 HIM PPO。以下命令在项目的 Isaac Lab 容器内、仓库根目录执行。
+Gym 任务名为 `RobotLab-Isaac-Velocity-StonesLegacy-ATDog-DogW1-v0`，默认训练器为 HIM PPO。以下命令在项目的 Isaac Lab 容器内、仓库根目录执行。
 
 ## 无足端规划的关节动作蒸馏（unified02）
 
@@ -139,13 +141,13 @@ Teacher 合计成功 324/359（90.3%）。种子 2026 未参与调参。该组�
 从微调检查点继续训练 200 轮的示例命令如下。
 
 ```bash
-/workspace/isaaclab/isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task RobotLab-Isaac-Velocity-Stones-ATDog-DogW1-v0 --headless --num_envs 256 --resume --load_run 2026-12-12_19-24-01_stones_roll_ik --checkpoint model_48.pt --max_iterations 200
+/workspace/isaaclab/isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task RobotLab-Isaac-Velocity-StonesLegacy-ATDog-DogW1-v0 --headless --num_envs 256 --resume --load_run 2026-12-12_19-24-01_stones_roll_ik --checkpoint model_48.pt --max_iterations 200
 ```
 
 要从本次使用的旧模型重新热启动，可运行以下命令。
 
 ```bash
-/workspace/isaaclab/isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task RobotLab-Isaac-Velocity-Stones-ATDog-DogW1-v0 --headless --num_envs 256 --max_iterations 48 --him_init_checkpoint logs/rsl_rl/atdog_dog_w1_stones_map_teacher/2026-12-12_16-25-03_flatwarm_dec10_finetune/model_100.pt --run_name stones_roll_ik
+/workspace/isaaclab/isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py --task RobotLab-Isaac-Velocity-StonesLegacy-ATDog-DogW1-v0 --headless --num_envs 256 --max_iterations 48 --him_init_checkpoint logs/rsl_rl/atdog_dog_w1_stones_map_teacher/2026-12-12_16-25-03_flatwarm_dec10_finetune/model_100.pt --run_name stones_roll_ik
 ```
 
 ### 两个指标为什么会同时为零
