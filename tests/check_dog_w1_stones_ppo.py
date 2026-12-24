@@ -41,13 +41,30 @@ def main():
         stone = ~cmd.flat
         assert stone.sum() == 13
         with torch.inference_mode():
-            sizes = cmd.box[stone, 8:14, 2].clone()
+            assert not hasattr(cmd, "lidar") and not hasattr(cmd, "grid")
+            assert "contact_forces" not in raw.scene.sensors and not hasattr(cmd, "contacts")
+            assert not cfg.scene.robot.spawn.activate_contact_sensors
+            assert cfg.terminations.illegal_contact is None
+            assert cfg.rewards.contact_forces is None and cfg.rewards.undesired_contacts is None
+            assert [cmd.robot.body_names[i] for i in cmd.feet] == ["FL_foot", "FR_foot", "RL_foot", "RR_foot"]
+            hulls = cmd.wheel_hulls
+            assert hulls.shape[0] == 4 and hulls.shape[2] == 3
+            radii = hulls[:, :, :2].norm(dim=2).amax(1)
+            widths = hulls[:, :, 2].amax(1) - hulls[:, :, 2].amin(1)
+            torch.testing.assert_close(radii, torch.full_like(radii, .07876), atol=.001, rtol=0.)
+            torch.testing.assert_close(widths, torch.full_like(widths, .044), atol=.001, rtol=0.)
+            assert cmd.full_elevation.shape == (86, 24)
+            assert (cmd.full_elevation == .20).sum() == 2 * 24**2 + 6 * 4**2
+            pose = env.critic_term_slices["map_pose"]
+            target = env.critic_term_slices["single_target"]
+            torch.testing.assert_close(exported.terrain_encoder.centers, cmd.plan.points.reshape(1, -1))
+            torch.testing.assert_close(exported.terrain_encoder.elevation, cmd.full_elevation)
             obs, _ = env.reset()
-            assert not torch.equal(sizes, cmd.box[stone, 8:14, 2])
+            assert (cmd.box[stone, 8:14, 2] == .20).all()
             assert not cmd.centers[cmd.flat].any()
             assert not (cmd.box[cmd.flat, :, 4] > 0).any()
             torch.testing.assert_close(cmd.box[stone, 8:14, :2], cmd.centers[stone, :, :2])
-            torch.testing.assert_close(env.get_critic_observations()[:, -26:-8], cmd.centers.flatten(1))
+            assert not env.get_critic_observations()[cmd.flat, pose].any()
             print("[probe] sizes", cmd.box[stone, 8:14, 2].unique().tolist(), flush=True)
         seen = torch.zeros_like(stone)
         with torch.inference_mode():
@@ -56,12 +73,12 @@ def main():
                 assert torch.isfinite(action).all()
                 if i % 25 == 0:
                     critic = env.get_critic_observations()
-                    torch.testing.assert_close(action, exported(obs, critic[:, 62:-26].reshape(-1, 4, 96, 64), critic[:, -26:-8].reshape(-1, 6, 3), critic[:, -8:]))
+                    torch.testing.assert_close(action, exported(obs, critic[:, pose], critic[:, target]))
                     pos = cmd.robot.data.root_pos_w - raw.scene.env_origins
+                    torch.testing.assert_close(critic[stone, pose][:, :3], pos[stone])
                     print("[probe]", i, "xyz", pos[stone].mean(0).tolist(),
                           "speed", cmd.vel_command_b[stone, 0].mean().item(),
-                          "gap/end", cmd.lidar.gap[0].item(), cmd.lidar.exit[0].item(),
-                          "contact", cmd.loaded()[stone].float().mean().item(),
+                          "geometric_support", cmd.loaded()[stone].float().mean().item(),
                           "target", cmd.target[0].tolist(), "hits", cmd.visited.sum().item(), flush=True)
                 assert not cmd.plan.active[cmd.flat].any()
                 seen |= cmd.plan.active

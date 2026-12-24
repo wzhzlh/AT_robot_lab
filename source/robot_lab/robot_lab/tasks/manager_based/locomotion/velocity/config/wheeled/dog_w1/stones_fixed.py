@@ -1,45 +1,28 @@
-"""固定图纸六桩。碰撞体、雷达与奖励共用图纸尺寸。"""
+"""固定图纸六桩。碰撞体、静态地图与奖励共用图纸尺寸。"""
 
 import torch
+import omni.physx
+import omni.usd
+from pxr import PhysicsSchemaTools, Usd, UsdGeom, UsdPhysics, UsdUtils
 from isaaclab.envs.mdp.actions import JointPositionAction
 from isaaclab.managers import ObservationTermCfg
 from isaaclab.utils import configclass
+from isaaclab.utils.math import quat_apply_inverse
 
 from .actions import DogW1WheelVelocityAction
-from .stones_balance import guard_knees
-from .stones_layout import STONE_SIZE, PLATFORM_SIZE, END_X, HEIGHT
+from .stones_layout import CELL, FULL_MIN, FULL_SHAPE, STONE_SIZE, PLATFORM_SIZE, END_X, HEIGHT
+from .stones_observations import StonesMap
 from .stones_perception import FIXED_TOPS, FixedTarget
-from .stones_ppo import StonesCommand, StonesPPOEnvCfg, command
+from .stones_ppo import WHEELS, StonesCommand, StonesPPOEnvCfg, command
 
 
-def stone_centers(env):
-    return command(env).centers.flatten(1)
-
-
-class SingleSwingAction(JointPositionAction):
-    """普通六桩独立执行保护，保持原始策略动作维度、轮速及平地动作。"""
-
-    def __init__(self, cfg, env):
-        super().__init__(cfg, env)
-        names = self._asset.data.joint_names
-        self.knees = [names.index(f"{leg}_calf_joint") for leg in ("FL", "FR", "RL", "RR")]
-        self.cols = [self._joint_ids.index(j) for j in self.knees]
-
-    def apply_actions(self):
-        cmd = command(self._env)
-        target = self.processed_actions.clone()
-        # 用最近控制周期载荷避免接触抖动，持续失载时才限制缩腿。
-        history = self._env.scene["contact_forces"].data.net_forces_w_history
-        load = history[:, :, cmd.contacts, 2]
-        swing = cmd.target[:, :4].bool()
-        recent = load.amax(1)
-        # 支撑轮被动卸载时，先限制继续屈膝，避免动作保护干扰正常的承重调节。
-        # 支撑轮持续失载才干预，仍在承重的腿保留姿态调节能力。
-        missing = ~((recent > 2.) | swing).all(1)
-        target[:, self.cols] = guard_knees(
-            target[:, self.cols], self._asset.data.joint_pos[:, self.knees],
-            cmd.plan.side, ~cmd.flat & missing, swing, recent)
-        self._asset.set_joint_position_target(target, joint_ids=self._joint_ids)
+def map_pose(env):
+    """仿真以机身位姿模拟雷达定位经外参补偿后的输出，地面为 z=0。"""
+    cmd = command(env)
+    data = cmd.robot.data
+    xyz = data.root_pos_w - env.scene.env_origins
+    yaw = data.heading_w[:, None]
+    return torch.cat((xyz, yaw.cos(), yaw.sin()), 1).masked_fill(cmd.flat[:, None], 0.)
 
 
 class RelayWheelAction(DogW1WheelVelocityAction):
@@ -73,21 +56,57 @@ class RelayWheelAction(DogW1WheelVelocityAction):
                                      data.joint_pos[:, cmd.calf_ids])
         stride = cmd.plan.knots[step, 3] - cmd.plan.knots[step, 2]
         ready = (cmd.plan.leg < 2) | (error + stride >= -.045)
-        braking = swing & (near & ready & ~cmd.plan.air)[:, None]
+        braking = swing & (near & ready)[:, None]
         limited = torch.where(braking, target.clamp(-.8, .8), torch.where(swing, target, rolling))
         return torch.where(active[:, None], limited, target)
 
 
 class FixedStonesCommand(StonesCommand):
+
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
-        self.lidar.fixed_platforms = True
+        # URDF 导入器把碰撞属性挂在父 Xform 上。用独立的内存场景烘焙同一网格，
+        # 仅读取四只轮子的局部凸包顶点，所有环境共用，不改仿真碰撞体。
+        stage = omni.usd.get_context().get_stage()
+        cooking = omni.physx.get_physx_cooking_interface()
+        temp = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageMetersPerUnit(temp, 1.)
+        UsdGeom.SetStageUpAxis(temp, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(temp, "/physicsScene")
+        cache = UsdUtils.StageCache.Get()
+        stage_id = cache.Insert(temp)
+        vertices = []
+        try:
+            for name in WHEELS:
+                root = stage.GetPrimAtPath(f"/World/envs/env_0/Robot/{name}")
+                mesh, = [prim for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies())
+                         if prim.IsA(UsdGeom.Mesh) and "/collisions/" in str(prim.GetPath())]
+                source = UsdGeom.Mesh(mesh)
+                clone = UsdGeom.Mesh.Define(temp, f"/{name}")
+                clone.CreatePointsAttr(source.GetPointsAttr().Get())
+                clone.CreateFaceVertexCountsAttr(source.GetFaceVertexCountsAttr().Get())
+                clone.CreateFaceVertexIndicesAttr(source.GetFaceVertexIndicesAttr().Get())
+                UsdPhysics.CollisionAPI.Apply(clone.GetPrim())
+                UsdPhysics.MeshCollisionAPI.Apply(clone.GetPrim()).CreateApproximationAttr().Set("convexHull")
+                hulls = []
+                cooking.request_convex_collision_representation(
+                    stage_id=stage_id.ToLongInt(), collision_prim_id=PhysicsSchemaTools.sdfPathToInt(str(clone.GetPath())),
+                    run_asynchronously=False, on_result=lambda result, shapes: hulls.extend(shapes))
+                if len(hulls) != 1:
+                    raise RuntimeError(f"{name} 未生成单个轮胎碰撞凸包")
+                transform, _ = UsdGeom.XformCache().ComputeRelativeTransform(mesh, root)
+                vertices.append(torch.tensor([list(transform.Transform(tuple(v))) for v in hulls[0].vertices],
+                                             dtype=torch.float32, device=self.device))
+        finally:
+            cache.Erase(stage_id)
+        self.wheel_hulls = torch.nn.utils.rnn.pad_sequence(vertices, batch_first=True)
+        self.world_up = self.best.new_tensor([0., 0., 1.])
+        self.full_elevation = StonesMap(self.device).full
         self.plan = FixedTarget(self.num_envs, self.device)
         self.plan.enabled = ~self.flat
         self.centers = self.plan.points[:6].expand(self.num_envs, -1, -1).clone()
         self.centers[self.flat] = 0.
         self.curriculum_limit = self.level = 2
-        self.encoder_gate = True
         self.end_hold_best = self.best.clone()
         self.focus_step = -1
         self.swing_best = self.best[:, None].repeat(1, len(self.plan.order))
@@ -102,6 +121,23 @@ class FixedStonesCommand(StonesCommand):
         self.covered = self.previous_top.any(1)
         for key in ("rear_stones", "covered_count", "balance_cost", "landing_bonus", "full_course", "unsafe_swing_s"):
             self.metrics[key] = self.best.clone()
+
+    def loaded(self):
+        """仅供奖励、终止和回放使用的几何贴地估计，不参与换步和执行。"""
+        data = self.robot.data
+        feet = data.body_pos_w[:, self.feet] - self._env.scene.env_origins[:, None]
+        vz = data.body_link_lin_vel_w[:, self.feet, 2]
+        # 桩间空隙即使轮心恰好经过桩顶高度，也不能算支撑。
+        delta = (feet[:, :, None, :2] - self.box[:, None, :, :2]).abs().amax(3)
+        inside = (delta < self.box[:, None, :, 2] * .5) & (self.box[:, None, :, 4] > 0.)
+        surface = HEIGHT * (~self.flat[:, None])
+        # 把世界竖直方向转到每只轮的局部系，保留轮轴倾角和轮子自身转角。
+        up = quat_apply_inverse(data.body_quat_w[:, self.feet], self.world_up.expand_as(feet))
+        lowest = torch.einsum("nld,lvd->nlv", up, self.wheel_hulls).amin(2)
+        height_error = feet[:, :, 2] + lowest - surface
+        close = height_error.abs() <= self._env.cfg.support_height_tol
+        slow = vz.abs() <= self._env.cfg.support_speed_tol
+        return (self.flat[:, None] | inside.any(2)) & close & slow
 
     def _layout(self, ids):
         self.end_hold_best[ids] = 0.
@@ -137,24 +173,39 @@ class FixedStonesCommand(StonesCommand):
         self.speed[selected] = self._env.cfg.stone_speed
         self.vel_command_b[selected] = 0.
         self.vel_command_b[selected, 0] = self.speed[selected]
-        self.lidar.gap[selected] = .60
-        self.lidar.exit[selected] = 2.50
 
 
 @configclass
 class FixedStonesEnvCfg(StonesPPOEnvCfg):
     stones_level = 2
     stone_speed: float = .39
+    support_height_tol: float = .004
+    support_speed_tol: float = .15
     support_sizes = (PLATFORM_SIZE,)*2 + (STONE_SIZE,)*6
 
     def __post_init__(self):
         super().__post_init__()
+        # 固定图纸不用接触传感器。物理碰撞、摩擦与动力学仍然启用。
+        self.scene.contact_forces = None
+        self.scene.robot.spawn.activate_contact_sensors = False
+        self.rewards.contact_forces = None
+        self.rewards.undesired_contacts = None
+        self.terminations.illegal_contact = None
+        for term in (self.rewards.feet_contact, self.rewards.feet_contact_without_cmd, self.rewards.feet_slide):
+            term.params["sensor_cfg"] = None
         self.commands.base_velocity.class_type = FixedStonesCommand
-        self.actions.joint_pos.class_type = SingleSwingAction
+        self.actions.joint_pos.class_type = JointPositionAction
         self.actions.joint_vel.class_type = RelayWheelAction
-        self.stones_elevation_contract["fixed_tops_m"] = [list(p) for p in FIXED_TOPS]
+        self.stones_elevation_contract = {
+            "frame": "start_platform_center_xy_floor_z_forward_left_up",
+            "cell_size_m": CELL, "full_shape_xy": list(FULL_SHAPE), "full_min_xy_m": list(FULL_MIN),
+            "fixed_tops_m": [list(p) for p in FIXED_TOPS],
+            "map_pose": ["base_x_m", "base_y_m", "base_z_m", "cos_yaw", "sin_yaw"],
+            "flat_pose": [0.] * 5, "target_frame": "base_yaw_forward_left_up",
+            "target": self.stones_elevation_contract["target"],
+        }
         critic = self.observations.critic
         target = critic.single_target
         del critic.single_target
-        critic.stone_centers = ObservationTermCfg(func=stone_centers)
+        critic.map_pose = ObservationTermCfg(func=map_pose)
         critic.single_target = target

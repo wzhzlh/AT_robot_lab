@@ -39,10 +39,16 @@ def stepping_command(command, lateral_threshold, yaw_threshold):
     return (command[:, 1].abs() >= lateral_threshold) | (command[:, 2].abs() >= yaw_threshold)
 
 
+def wheel_support(env, sensor_cfg):
+    """固定六桩和平地混训按轮端运动学评分，其他任务沿用各自的传感器。"""
+    if sensor_cfg is None:
+        return env.command_manager.get_term("base_velocity").loaded()
+    return env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] > 0.0
+
+
 def standing_contact(env, command_name, sensor_cfg, translation_threshold=0.05, yaw_threshold=0.05):
     """Reward ongoing wheel support, not only the first frame of touchdown."""
-    sensor = env.scene.sensors[sensor_cfg.name]
-    contacts = sensor.data.current_contact_time[:, sensor_cfg.body_ids] > 0.0
+    contacts = wheel_support(env, sensor_cfg)
     command = env.command_manager.get_command(command_name)
     stationary = ~moving_command(command, translation_threshold, yaw_threshold)
     upright = (-env.scene["robot"].data.projected_gravity_b[:, 2]).clamp(0.0, 0.7) / 0.7
@@ -54,7 +60,7 @@ class PhaseContactReward(ManagerTermBase):
 
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
-        if list(cfg.params["sensor_cfg"].body_names) != FOOT_ORDER:
+        if cfg.params["sensor_cfg"] is not None and list(cfg.params["sensor_cfg"].body_names) != FOOT_ORDER:
             raise ValueError("PhaseContactReward requires ordered FL, FR, RL, RR wheel contacts.")
         self.clock = DogW1Phase(cfg, env)
         self.debug_metrics = {}
@@ -73,7 +79,7 @@ class PhaseContactReward(ManagerTermBase):
         if lateral_gait_threshold is not None:
             stepping = stepping_command(command, lateral_gait_threshold, yaw_threshold)
             stance = torch.where(stepping[:, None], stance, torch.ones_like(stance))
-        contact = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] > 0.0
+        contact = wheel_support(env, sensor_cfg)
         if wall_contact_gait:
             state = env.reward_manager.get_term_cfg("wall_response_hip").func
             state.evaluate(env)
@@ -186,7 +192,7 @@ def wheel_ground_slip(env, sensor_cfg, asset_cfg, wheel_radius):
         data.body_pos_w[:, ids], data.body_com_pos_w[:, ids],
         data.body_lin_vel_w[:, ids], data.body_ang_vel_w[:, ids], wheel_radius,
     )
-    contact = env.scene.sensors[sensor_cfg.name].data.current_contact_time[:, sensor_cfg.body_ids] > 0.0
+    contact = wheel_support(env, sensor_cfg)
     return (torch.linalg.vector_norm(velocity[..., :2], dim=-1) * contact).sum(dim=1)
 
 

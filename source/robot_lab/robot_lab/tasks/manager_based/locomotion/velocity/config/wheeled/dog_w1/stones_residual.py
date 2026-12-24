@@ -1,4 +1,4 @@
-"""固定六桩的单步接触门控、轮端阻抗执行与单策略 PPO 残差。"""
+"""固定六桩的里程换步、轮端阻抗执行与单策略 PPO 残差。"""
 
 import torch
 import isaaclab.sim as sim_utils
@@ -12,7 +12,6 @@ from .stones_planner import SETTLE_S, STOP_X, braking_profile
 class ResidualStonesCommand(FixedStonesCommand):
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
-        self.encoder_gate = False
         self.foot_ids = torch.tensor(self.feet, device=self.device)
         self.travel = self.best.clone()
         self.wheel_velocity = torch.zeros_like(self.support_frames[:, :, 0], dtype=torch.float)
@@ -20,10 +19,10 @@ class ResidualStonesCommand(FixedStonesCommand):
         self.impedance = self.best.new_tensor([1000., 1000., 1300.]).view(1, 1, 3)
         self.joint_damping = .38
         self.forward_shift = .05
-        self.lateral_shift = .05
+        self.lateral_shift = env.cfg.lateral_shift
         self.entry_shift = .018
         self.contact_k = 1000.
-        self.contact_d = 12.
+        self.contact_d = env.cfg.contact_d
         # 从起台中心出发，前后轮从默认站姿滚动到图纸起摆点。
         self.plan.course.roll_start = 0.
         self.plan.course.first = self.best.new_tensor([.257, .257, -.257, -.257])
@@ -66,11 +65,14 @@ class ResidualJointAction(DogW1PlannedJointPositionAction):
 
 @configclass
 class ResidualStonesEnvCfg(FixedStonesEnvCfg):
-    stone_speed: float = .325
-    support_preload: float = 23.
+    stone_speed: float = .26
+    support_preload: float = 28.
     front_swing_preload: float = 5.
-    support_share: float = .78
-    exit_shift: float = .035
+    support_share: float = .85
+    # 支撑轮侧向移重幅值（m），左后轮登台时叠加终台补偿。
+    lateral_shift: float = .065
+    exit_shift: float = .032
+    contact_d: float = 20.
 
     def __post_init__(self):
         super().__post_init__()
@@ -83,8 +85,6 @@ class ResidualStonesEnvCfg(FixedStonesEnvCfg):
         self.actions.joint_pos.planner_tilt = .30
         self.actions.joint_pos.planner_pitch_damping = 2.
         self.actions.joint_pos.planner_roll_feedback = -10.
-        self.actions.joint_pos.planner_contact_min = 18.
-        self.actions.joint_pos.planner_contact_gain = .5
         self.actions.joint_vel.class_type = DogW1WheelVelocityAction
         self.actions.joint_vel.stone_max_wheel_speed = 12.
         self.actions.joint_vel.stone_wheel_residual_scale = .04

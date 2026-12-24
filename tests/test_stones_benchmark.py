@@ -25,7 +25,7 @@ class FakeEnv:
                                    robot=SimpleNamespace(data=data), feet=[0, 1, 2, 3],
                                    box=torch.zeros(20, 16, 5), speed=torch.zeros(20),
                                    loaded=lambda: torch.ones(20, 4, dtype=torch.bool),
-                                   lidar=SimpleNamespace(generator=torch.Generator()), level=0, windows=1,
+                                   level=0, windows=1,
                                    bottom=torch.arange(20) == 1, ended=torch.arange(20) == 1)
         self.cmd.box[:, 8:14, 0] = torch.arange(6)*.3 + .8
         self.cmd.box[:, 8:14, 1] = torch.tensor([.2, -.2]*3)
@@ -54,6 +54,24 @@ class FakeEnv:
 
 
 class TestBenchmark(unittest.TestCase):
+    def test_flat_first_episode_only(self):
+        env = FakeEnv()
+        original = env.step
+
+        def step(action):
+            # 平地第一台在首轮第 2 帧和第 4 帧重复重置，只计一次。
+            if env.i in (1, 3):
+                env._reset_idx(torch.tensor([13]))
+            return original(action)
+
+        env.step = step
+        runner = SimpleNamespace(env=env, get_inference_policy=lambda: lambda _: None,
+                                 alg=SimpleNamespace(actor_critic=torch.nn.Identity()))
+        result = benchmark(runner, 14, rounds=2, full_flat=True)
+        self.assertEqual(result["flat_episodes"], 14)
+        self.assertEqual(result["flat_bad_orientation"], 14)
+        self.assertEqual(result["flat_survived"], 0)
+
     def test_focus_step(self):
         result = dict(episodes=208, step_releases=[208, 208, 201, 190, 181, 175, 0],
                       step_stats={"settled": [208, 200, 190, 181, 175, 0, 0]})
@@ -93,6 +111,8 @@ class TestBenchmark(unittest.TestCase):
 
     def test_strict_swing(self):
         env = FakeEnv()
+        env.cmd.centers = env.cmd.box[:, 8:14, :3].clone()
+        env.cmd.plan = SimpleNamespace(index=torch.zeros(20, dtype=torch.long), order=torch.tensor([[0, 0]]*16))
         env.cmd.target[:, 0] = env.cmd.target[:, 7] = 1.
         env.cmd.robot.data.root_pos_w[:, 0] = 1.
         original = env.step
@@ -102,10 +122,14 @@ class TestBenchmark(unittest.TestCase):
         def step(action):
             result = original(action)
             loaded.fill_(True)
+            if env.i == 1:
+                env.cmd.plan.index.zero_()
             if env.i == 2:
                 loaded[:, 0] = False
                 loaded[4, 1] = False
+                env.cmd.plan.index.fill_(1)
                 env.cmd.robot.data.body_pos_w[~loaded] = torch.tensor([.8, .2, .33])
+                loaded[4, 2] = False
             return result
 
         env.step = step
@@ -115,6 +139,9 @@ class TestBenchmark(unittest.TestCase):
         self.assertEqual(result["passed"], 18)
         self.assertEqual(result["single_swing_passed"], 16)
         self.assertEqual(result["gait_frames"]["multi_lift"], 2)
+        self.assertEqual(result["off_target_by_step_leg"][0], [0, 2, 0, 0])
+        self.assertEqual(result["off_target_by_step_leg"][1], [0, 0, 0, 0])
+        self.assertEqual(result["missing_support_by_step_leg"][0], [0, 0, 2, 0])
 
     def test_all_steps_must_lift(self):
         env = FakeEnv()

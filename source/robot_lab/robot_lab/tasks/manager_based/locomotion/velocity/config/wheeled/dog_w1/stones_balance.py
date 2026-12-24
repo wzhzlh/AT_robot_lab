@@ -23,20 +23,19 @@ def landing_bonus(first, landed, central, supports, y):
 
 
 def update_coverage(previous, covered, contact):
-    """与独立整段回放一致，要求同一轮连续两帧在同一桩顶承重。"""
+    """与独立整段回放一致，要求同一轮连续两帧在同一桩顶贴地。"""
     return covered | (previous & contact).any(1)
 
 
-def guard_knees(target, current, side, enabled, swing, load):
-    """仅允许指定腿在其余三轮承重时主动缩腿，左右膝关节正向相反。"""
-    # 仅承重轮允许被动屈膝缓冲，卸载后限制继续收腿。
-    allowed = swing & ((load > 2.) | swing).all(1, keepdim=True) & (swing.sum(1, keepdim=True) == 1)
+def guard_knees(target, current, side, enabled, swing, support):
+    """按布尔支撑状态限制主动缩腿，左右膝关节正向相反。"""
+    allowed = swing & (support | swing).all(1, keepdim=True) & (swing.sum(1, keepdim=True) == 1)
     # 直膝角约为左右 ±π/2，限制支撑腿继续向屈膝方向收缩。
     bend = current - side * 1.5708
     guarded = side * 1.5708 + (target - side * 1.5708).clamp(-bend.abs(), bend.abs())
     # 失载时先抑制继续屈膝，限制单次修正幅度，减少刚性限位引起的冲击。
     guarded = target + (guarded - target).clamp(-.10, .10)
-    compliance = (load > 2.).float() * ~swing
+    compliance = (support & ~swing).float()
     return torch.where(enabled[:, None] & ~allowed, torch.lerp(guarded, target, compliance), target)
 
 

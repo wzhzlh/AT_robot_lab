@@ -49,36 +49,18 @@ class _HIMPolicyExporter(torch.nn.Module):
         return self.actor(self.proprio_features(obs_history))
 
 
-class _HIMTerrainExporter(_HIMPolicyExporter):
+class _HIMStaticMapExporter(_HIMPolicyExporter):
     def __init__(self, actor_critic, normalizer=None):
         super().__init__(actor_critic, normalizer)
         self.terrain_encoder = copy.deepcopy(actor_critic.terrain_encoder)
 
-    def forward(self, obs_history: torch.Tensor, local_elevation: torch.Tensor,
-                stone_centers: torch.Tensor, foot_plan: torch.Tensor):
-        features = torch.cat((local_elevation.flatten(1), stone_centers.flatten(1), foot_plan.flatten(1)), dim=1)
-        terrain = self.terrain_encoder(features)
-        return self.actor(torch.cat((self.proprio_features(obs_history), terrain), dim=-1))
-
-
-class _HIMLidarExporter(_HIMTerrainExporter):
-    def forward(self, obs_history: torch.Tensor, lidar: torch.Tensor, single_target: torch.Tensor):
-        features = self.terrain_encoder(torch.cat((lidar.flatten(1), single_target), 1))
+    def forward(self, obs_history: torch.Tensor, map_pose: torch.Tensor, single_target: torch.Tensor):
+        features = self.terrain_encoder(torch.cat((map_pose, single_target), 1))
         return self.actor(torch.cat((self.proprio_features(obs_history), features), 1))
 
 
-class _HIMLocalMapExporter(_HIMTerrainExporter):
-    def forward(self, obs_history: torch.Tensor, local_elevation: torch.Tensor):
-        terrain = self.terrain_encoder(local_elevation.flatten(1))
-        return self.actor(torch.cat((self.proprio_features(obs_history), terrain), dim=-1))
-
-
 def _policy_exporter(actor_critic, normalizer):
-    cls = _HIMTerrainExporter if getattr(actor_critic, "terrain_encoder", None) is not None else _HIMPolicyExporter
-    if cls is _HIMTerrainExporter and not actor_critic.terrain_center_count and not actor_critic.terrain_plan_dim:
-        cls = _HIMLocalMapExporter
-    if getattr(actor_critic, "compact_terrain", False) and not actor_critic.terrain_center_count:
-        cls = _HIMLidarExporter
+    cls = _HIMStaticMapExporter if getattr(actor_critic, "terrain_encoder", None) is not None else _HIMPolicyExporter
     return cls(actor_critic, normalizer).cpu().eval()
 
 
@@ -96,21 +78,9 @@ def export_him_policy_as_onnx(actor_critic, path: str, filename: str = "policy.o
     dummy = torch.zeros(1, actor_critic.num_actor_obs, dtype=torch.float32)
     inputs = dummy
     input_names = ["obs_history"]
-    if isinstance(exporter, _HIMLocalMapExporter):
-        inputs = (dummy, torch.zeros(1, *actor_critic.terrain_map_shape))
-        input_names.append("local_elevation")
-    elif isinstance(exporter, _HIMLidarExporter):
-        inputs = (dummy, torch.zeros(1, actor_critic.terrain_channels, *actor_critic.terrain_map_shape),
-                  torch.zeros(1, actor_critic.terrain_plan_dim))
-        input_names.extend(["lidar", "single_target"])
-    elif isinstance(exporter, _HIMTerrainExporter):
-        shape = actor_critic.terrain_map_shape
-        if actor_critic.compact_terrain:
-            shape = (actor_critic.terrain_channels, *shape)
-        inputs = (dummy, torch.zeros(1, *shape),
-                  torch.zeros(1, actor_critic.terrain_center_count, 3),
-                  torch.zeros(1, actor_critic.terrain_plan_dim))
-        input_names.extend(["local_elevation", "stone_centers", "foot_plan"])
+    if isinstance(exporter, _HIMStaticMapExporter):
+        inputs = (dummy, torch.zeros(1, 5), torch.zeros(1, actor_critic.terrain_plan_dim))
+        input_names.extend(["map_pose", "single_target"])
     torch.onnx.export(
         exporter, inputs, os.path.join(path, filename), input_names=input_names,
         output_names=["actions"], opset_version=17,
@@ -136,19 +106,13 @@ def _build_him_deployment_metadata(actor_critic, env) -> dict[str, object]:
             "source": "critic_observations",
             "slice": list(actor_critic.terrain_scan_slice),
             "latent_dim": int(actor_critic.terrain_latent_dim),
-            "local_elevation_shape": list(actor_critic.terrain_map_shape),
-            "stone_centers_shape": [actor_critic.terrain_center_count, 3],
+            "full_elevation_shape": list(actor_critic.terrain_map_shape),
             "foot_plan_dim": int(actor_critic.terrain_plan_dim),
-            "exported_inputs": ["obs_history", "local_elevation", "stone_centers", "foot_plan"],
         }
-    if getattr(actor_critic, "compact_terrain", False):
         terrain = metadata["terrain_scan"]
-        terrain["local_elevation_shape"].insert(0, actor_critic.terrain_channels)
-        if not actor_critic.terrain_center_count:
-            terrain.pop("stone_centers_shape")
-            terrain["exported_inputs"] = ["obs_history", "lidar", "single_target"]
-    if "terrain_scan" in metadata and not actor_critic.terrain_center_count and not actor_critic.terrain_plan_dim:
-        metadata["terrain_scan"]["exported_inputs"] = ["obs_history", "local_elevation"]
+        terrain["stone_centers_shape"] = [actor_critic.terrain_encoder.centers.numel() // 3, 3]
+        terrain["embedded_constants"] = ["full_elevation", "stone_centers"]
+        terrain["exported_inputs"] = ["obs_history", "map_pose", "single_target"]
     if env is None or not hasattr(env, "get_him_deployment_metadata"):
         return metadata
 

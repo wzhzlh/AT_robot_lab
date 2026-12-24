@@ -129,26 +129,26 @@ class HIMEstimator(nn.Module):
 
         parts = self.encoder(obs_history)
         pred_vel = parts[..., : self.vel_slice[1] - self.vel_slice[0]]
-        latent_student = F.normalize(parts[..., self.vel_slice[1] - self.vel_slice[0] :], dim=-1, p=2)
+        latent_history = F.normalize(parts[..., self.vel_slice[1] - self.vel_slice[0] :], dim=-1, p=2)
         latent_target = F.normalize(self.target(target_obs), dim=-1, p=2)
 
         with torch.no_grad():
             proto = F.normalize(self.proto.weight.data.clone(), dim=-1, p=2)
             self.proto.weight.copy_(proto)
 
-        score_student = latent_student @ self.proto.weight.T
+        score_history = latent_history @ self.proto.weight.T
         score_target = latent_target @ self.proto.weight.T
 
         with torch.no_grad():
-            assign_student = sinkhorn(score_student)
+            assign_history = sinkhorn(score_history)
             assign_target = sinkhorn(score_target)
 
-        log_prob_student = F.log_softmax(score_student / self.temperature, dim=-1)
+        log_prob_history = F.log_softmax(score_history / self.temperature, dim=-1)
         log_prob_target = F.log_softmax(score_target / self.temperature, dim=-1)
 
         swap_loss = -0.5 * (
-            torch.sum(assign_target * log_prob_student, dim=-1).mean()
-            + torch.sum(assign_student * log_prob_target, dim=-1).mean()
+            torch.sum(assign_target * log_prob_history, dim=-1).mean()
+            + torch.sum(assign_history * log_prob_target, dim=-1).mean()
         )
         estimation_loss = F.mse_loss(pred_vel, target_vel)
         total_loss = velocity_loss_coef * estimation_loss + swap_loss_coef * swap_loss

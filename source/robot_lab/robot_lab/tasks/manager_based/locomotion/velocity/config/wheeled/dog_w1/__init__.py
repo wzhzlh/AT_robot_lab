@@ -123,28 +123,6 @@ gym.register(
     },
 )
 
-# 仅供旧检查点回放及历史回归测试。
-gym.register(
-    id="RobotLab-Isaac-Velocity-StonesLegacy-ATDog-DogW1-v0",
-    entry_point="isaaclab.envs:ManagerBasedRLEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{__name__}.stones_env_cfg:ATDogDogW1StonesEnvCfg",
-        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_him_cfg:ATDogDogW1StonesHIMRunnerCfg",
-        "rsl_rl_him_cfg_entry_point": f"{agents.__name__}.rsl_rl_him_cfg:ATDogDogW1StonesHIMRunnerCfg",
-    },
-)
-
-gym.register(
-    id="RobotLab-Isaac-Velocity-StonesFlat-ATDog-DogW1-v0",
-    entry_point="isaaclab.envs:ManagerBasedRLEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{__name__}.stones_env_cfg:ATDogDogW1StonesFlatEnvCfg",
-        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_him_cfg:ATDogDogW1StonesFlatHIMRunnerCfg",
-        "rsl_rl_him_cfg_entry_point": f"{agents.__name__}.rsl_rl_him_cfg:ATDogDogW1StonesFlatHIMRunnerCfg",
-    },
-)
 gym.register(
     id="RobotLab-Isaac-Velocity-Gap-ATDog-DogW1-v0",
     entry_point="isaaclab.envs:ManagerBasedRLEnv",
@@ -153,16 +131,5 @@ gym.register(
         "env_cfg_entry_point": f"{__name__}.gap_env_cfg:ATDogDogW1GapEnvCfg",
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_him_cfg:ATDogDogW1GapHIMRunnerCfg",
         "rsl_rl_him_cfg_entry_point": f"{agents.__name__}.rsl_rl_him_cfg:ATDogDogW1GapHIMRunnerCfg",
-    },
-)
-
-gym.register(
-    id="RobotLab-Isaac-Velocity-Mixed-ATDog-DogW1-v0",
-    entry_point="isaaclab.envs:ManagerBasedRLEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{__name__}.mixed_env_cfg:ATDogDogW1MixedEnvCfg",
-        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_him_cfg:ATDogDogW1MixedHIMRunnerCfg",
-        "rsl_rl_him_cfg_entry_point": f"{agents.__name__}.rsl_rl_him_cfg:ATDogDogW1MixedHIMRunnerCfg",
     },
 )

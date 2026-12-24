@@ -1,31 +1,14 @@
-"""DogW1 双平台越沟，直接关节动作，教师仅额外读取动态局部图。"""
+"""DogW1 双平台越沟，直接关节动作。"""
 import torch
 import isaaclab.sim as sim
 from isaaclab.assets import RigidObjectCfg
-from isaaclab.managers import ManagerTermBase, ObservationTermCfg, RewardTermCfg, TerminationTermCfg
+from isaaclab.managers import ManagerTermBase, RewardTermCfg, TerminationTermCfg
 from isaaclab.utils import configclass
 
 from .flat_env_cfg import ATDogDogW1FlatEnvCfg
-from .stones_observations import grid_centers
-from .stones_layout import elevation_contract, GAP_BOXES, GAP_DEPTH, GAP_SIZE, GAP_WIDTH, LOCAL_MIN, LOCAL_SHAPE
+from .stones_layout import GAP_BOXES, GAP_DEPTH, GAP_SIZE, GAP_WIDTH
 
 FAR = GAP_SIZE / 2 + GAP_WIDTH
-
-
-class GapElevation(ManagerTermBase):
-    def __init__(self, cfg, env):
-        super().__init__(cfg, env)
-        self.x, self.y = grid_centers(LOCAL_SHAPE, LOCAL_MIN, env.device).reshape(-1, 2).T
-
-    def __call__(self, env):
-        data = env.scene["robot"].data
-        pos = data.root_pos_w - env.scene.env_origins
-        yaw = data.heading_w[:, None]
-        c, s = yaw.cos(), yaw.sin()
-        x = pos[:, :1] + c * self.x - s * self.y
-        y = pos[:, 1:2] + s * self.x + c * self.y
-        support = (x.abs() <= GAP_SIZE / 2) | ((x >= FAR) & (x <= FAR + GAP_SIZE))
-        return (support & (y.abs() <= GAP_SIZE / 2)).float() * GAP_DEPTH - pos[:, 2:3]
 
 
 def gap_failed(env):
@@ -82,9 +65,6 @@ def gap_progress(env):
 class ATDogDogW1GapEnvCfg(ATDogDogW1FlatEnvCfg):
     def __post_init__(self):
         super().__post_init__()
-        self.stones_elevation_contract = {k: v for k, v in elevation_contract().items()
-                                          if k.startswith("local_") or k in ("cell_size_m", "frame", "cell_sampling", "student_tensor")}
-        self.stones_elevation_contract.update(gap_width_m=GAP_WIDTH, gap_depth_m=GAP_DEPTH)
         self.scene.contact_forces.track_air_time = True
         self.scene.env_spacing = 8.
         self.scene.num_envs = 256
@@ -105,7 +85,6 @@ class ATDogDogW1GapEnvCfg(ATDogDogW1FlatEnvCfg):
         cmd.ranges.lin_vel_y = cmd.ranges.ang_vel_z = (0., 0.)
         cmd.resampling_time_range = (5., 5.)
         cmd.debug_vis = False
-        self.observations.critic.local_elevation = ObservationTermCfg(func=GapElevation)
         self.rewards.base_height_l2.params["target_height"] = GAP_DEPTH + .34
         self.rewards.base_height_l2.weight = -60.
         self.rewards.lin_vel_z_l2.weight = -.3

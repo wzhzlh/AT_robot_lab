@@ -55,17 +55,20 @@ class HIMOnPolicyRunner:
                 raise ValueError(
                     f"Terrain scan term {terrain_scan_term_name!r} is missing from the critic observation group."
                 )
-            centers_name = self.policy_cfg.pop("terrain_centers_term_name")
-            centers = self.env.critic_term_slices[centers_name] if self.policy_cfg["terrain_center_count"] else slice(scan_slice.stop, scan_slice.stop)
             plan_name = self.policy_cfg.pop("terrain_plan_term_name")
-            plan = self.env.critic_term_slices[plan_name] if self.policy_cfg["terrain_plan_dim"] else slice(scan_slice.stop, scan_slice.stop)
+            plan = self.env.critic_term_slices[plan_name]
             map_x, map_y = self.policy_cfg["terrain_map_shape"]
-            if (scan_slice.stop - scan_slice.start != map_x * map_y * self.policy_cfg.get("terrain_channels", 1)
-                    or centers.stop - centers.start != 3 * self.policy_cfg["terrain_center_count"]
+            if terrain_scan_term_name != "map_pose":
+                raise ValueError("仅支持静态地图定位 map_pose")
+            cmd = self.env.unwrapped.command_manager.get_term("base_velocity")
+            if cmd.full_elevation.shape != (map_x, map_y):
+                raise ValueError("全局静态图尺寸与策略配置不匹配")
+            self.policy_cfg["static_terrain"] = (cmd.full_elevation, cmd.plan.points)
+            scan_width = 5
+            if (scan_slice.stop - scan_slice.start != scan_width
                     or plan.stop - plan.start != self.policy_cfg["terrain_plan_dim"]):
-                raise ValueError("教师局部图、桩中心和足端计划输入维度不符合配置。")
+                raise ValueError("定位和单步目标的维度不符合配置。")
             self.policy_cfg["terrain_scan_slice"] = (scan_slice.start, scan_slice.stop)
-            self.policy_cfg["terrain_centers_slice"] = (centers.start, centers.stop)
             self.policy_cfg["terrain_plan_slice"] = (plan.start, plan.stop)
         if self.env.num_privileged_obs is None:
             raise ValueError(
@@ -204,7 +207,7 @@ class HIMOnPolicyRunner:
         if contract is None and not allow_legacy:
             raise ValueError("HIM checkpoint has no observation contract; explicit allow_legacy=True is required.")
         if contract is None:
-            print("[WARN] Loading legacy HIM weights without verified observation or teacher semantics.")
+            print("[WARN] Loading legacy HIM weights without verified observation or estimator semantics.")
         if contract is not None:
             legacy = "format_version" not in contract
             current_contract = self.env.get_observation_contract(legacy=legacy)
@@ -249,17 +252,19 @@ class HIMOnPolicyRunner:
         current_state = self.alg.actor_critic.state_dict()
         for name in ("value_mean", "value_var", "value_count"):
             key = name
-            if key not in model_state or weights_only:
+            if key in current_state and (key not in model_state or weights_only):
                 model_state[key] = current_state[key]
+        for key in ("terrain_encoder.elevation", "terrain_encoder.centers"):
+            if key in current_state and key in model_state and not torch.equal(current_state[key], model_state[key]):
+                raise ValueError(f"检查点的 {key} 与当前场地图纸不符")
         if critic_input_migrated:
             model = self.alg.actor_critic
-            if weights_only and getattr(model, "terrain_encoder", None) is not None and "terrain_encoder.0.weight" not in model_state:
+            if weights_only and getattr(model, "terrain_encoder", None) is not None and "terrain_encoder.elevation" not in model_state:
                 model_state = self._expand_blind_actor(model, model_state)
             model_state = self._migrate_critic_input_weights(model_state, saved_contract, current_contract)
             print(
                 "[WARN] HIM critic input layout changed: matched input columns by observation name/definition; "
-                "new critic columns zero-initialized; terrain map/planner encoder columns initialized for the "
-                "new local-map contract while matching stone-center columns are retained. "
+                "new critic columns zero-initialized. "
                 "PPO optimizer starts fresh; saved iteration retained. Value estimates must readapt."
             )
         if critic_input_migrated or observation_migrated:
@@ -342,14 +347,14 @@ class HIMOnPolicyRunner:
 
     @classmethod
     def _can_migrate_critic_inputs(cls, saved: dict, current: dict) -> bool:
-        """Allow only critic layout changes; actor and teacher semantics stay fixed."""
+        """Allow only critic layout changes; actor and estimator semantics stay fixed."""
         try:
             previous, updated = copy.deepcopy(saved), copy.deepcopy(current)
             old_terms = previous["groups"].pop("critic")
             new_terms = updated["groups"].pop("critic")
             old = cls._critic_term_layout(old_terms)
             new = cls._critic_term_layout(new_terms)
-            # Teacher fields drive estimator training and cannot silently change.
+            # Target fields drive estimator training and cannot silently change.
             required = ["base_lin_vel", *saved.get("teacher_target_terms", [])]
             for name in required:
                 if name not in old or name not in new or old[name][2] != new[name][2]:
@@ -407,42 +412,8 @@ class HIMOnPolicyRunner:
                 old_start, old_stop, _ = old[name]
                 weight[:, start:stop] = source[:, old_start:old_stop]
         adapted[key] = weight
-        terrain_key = "terrain_encoder.0.weight"
-        if terrain_key in checkpoint_state and terrain_key in current_state:
-            old_terrain = checkpoint_state[terrain_key]
-            new_terrain = current_state[terrain_key]
-            center_width = 3 * self.alg.actor_critic.terrain_center_count
-            map_width = self.alg.actor_critic.terrain_map_shape[0] * self.alg.actor_critic.terrain_map_shape[1]
-            if (old_terrain.shape[0] != new_terrain.shape[0]
-                    or old_terrain.shape[1] < center_width or new_terrain.shape[1] != map_width + center_width
-                    + self.alg.actor_critic.terrain_plan_dim):
-                raise ValueError("Cannot migrate terrain encoder after changing its latent or center dimensions")
-            migrated_terrain = torch.zeros_like(new_terrain)
-            saved_critic_terms = saved.get("groups", {}).get("critic", [])
-            old_plan_width = next(
-                (term["dim"] for term in saved_critic_terms if term["name"] == "foot_plan"), 0
-            )
-            old_scan_width = old_terrain.shape[1] - center_width - old_plan_width
-            if old_scan_width < 0:
-                raise ValueError("Checkpoint terrain encoder is missing its local map or stone-center inputs")
-            old_center_start = old_scan_width
-            migrated_terrain[:, map_width:map_width + center_width] = old_terrain[
-                :, old_center_start:old_center_start + center_width
-            ]
-            if old_scan_width == map_width:
-                migrated_terrain[:, :map_width] = old_terrain[:, :map_width]
-                copied_plan_width = min(old_plan_width, self.alg.actor_critic.terrain_plan_dim)
-                if copied_plan_width:
-                    old_plan_start = old_scan_width + center_width
-                    new_plan_start = map_width + center_width
-                    migrated_terrain[:, new_plan_start:new_plan_start + copied_plan_width] = old_terrain[
-                        :, old_plan_start:old_plan_start + copied_plan_width
-                    ]
-                new_plan_start = map_width + center_width + copied_plan_width
-                migrated_terrain[:, new_plan_start:] = 0.0
-            adapted[terrain_key] = migrated_terrain
         for name, value in checkpoint_state.items():
-            if name not in {key, terrain_key} and value.shape != current_state[name].shape:
+            if name != key and value.shape != current_state[name].shape:
                 raise ValueError(f"Cannot migrate non-input parameter {name}: {value.shape} -> {current_state[name].shape}")
         return adapted
 

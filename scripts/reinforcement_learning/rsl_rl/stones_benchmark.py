@@ -4,7 +4,7 @@ import torch
 
 
 @torch.inference_mode()
-def benchmark(runner, seed, rounds=2):
+def benchmark(runner, seed, rounds=2, full_flat=False):
     env = runner.env
     raw = env.unwrapped
     cmd = raw.command_manager.get_term("base_velocity")
@@ -17,8 +17,6 @@ def benchmark(runner, seed, rounds=2):
     cmd.level = 2
     cmd.evaluating = True
     raw.seed(seed)
-    cmd.lidar.generator.manual_seed(seed)
-    cmd.lidar.tick = 0
     policy = runner.get_inference_policy()
     total = n * rounds
     records = torch.zeros(total, 10, device=raw.device)
@@ -27,6 +25,10 @@ def benchmark(runner, seed, rounds=2):
     rr_support = torch.zeros(5, device=raw.device, dtype=torch.long)
     milestones = torch.zeros(5, 16, device=raw.device, dtype=torch.long)
     counts = torch.zeros(8, device=raw.device, dtype=torch.long)
+    flat_counts = torch.zeros(3, device=raw.device, dtype=torch.long)
+    flat_steps = []
+    # 用动作执行前的步号归因。第 17 个桶记录换步全部结束后的滚动。
+    faults = torch.zeros(2, 17, 4, device=raw.device, dtype=torch.long)
     try:
         for r in range(rounds):
             obs, _ = env.reset()
@@ -36,6 +38,7 @@ def benchmark(runner, seed, rounds=2):
                 assert (cmd.box[group, 8:14, 2] == .20).all()
                 torch.testing.assert_close(cmd.box[group, 8:14, :2], cmd.centers[group, :, :2])
             active = ~cmd.flat
+            flat_active = cmd.flat.clone()
             seen = torch.zeros(4, raw.num_envs, 16, device=raw.device, dtype=torch.bool)
             rows = torch.arange(raw.num_envs, device=raw.device)
             fixed = hasattr(cmd, "centers")
@@ -51,6 +54,14 @@ def benchmark(runner, seed, rounds=2):
             left = cmd.box[:, 8, 1] > 0
 
             def capture(ids):
+                # 只计平地首次终止。姿态超限或机身过低与超时同帧时仍算失败。
+                flat_ids = ids[flat_active[ids]]
+                tilt = raw.termination_manager.get_term("bad_orientation")[flat_ids]
+                timeout = raw.termination_manager.time_outs[flat_ids] & ~tilt & ~cmd.ended[flat_ids]
+                flat_counts[0] += tilt.sum()
+                flat_counts[1] += timeout.sum()
+                flat_counts[2] += (~tilt & ~timeout).sum()
+                flat_active[flat_ids] = False
                 ids_active = ids[active[ids]]
                 goal = raw.termination_manager.get_term("crossed")
                 passed = goal & ever.all(1) & ~cmd.ended & ~raw.termination_manager.time_outs
@@ -70,7 +81,8 @@ def benchmark(runner, seed, rounds=2):
             for step in range(raw.max_episode_length + 1):
                 requested = cmd.target[:, :4].bool().clone()
                 if fixed:
-                    before = cmd.plan.index.clamp_max(15)
+                    phase = cmd.plan.index.clone()
+                    before = phase.clamp_max(15)
                 actions = policy(obs)
                 obs, _, _, _ = env.step(actions)
                 data = cmd.robot.data
@@ -78,14 +90,14 @@ def benchmark(runner, seed, rounds=2):
                 boxes = cmd.box[:, None, 8:14]
                 xy = (feet[:, :, None, :2] - boxes[..., :2]).abs().amax(3)
                 z = (feet[:, :, None, 2] - .0765 - boxes[..., 4]).abs()
-                support = cmd.loaded()[:, :, None] & (xy < boxes[..., 2] / 2) & (z < .02)
+                loaded = cmd.loaded()
+                support = loaded[:, :, None] & (xy < boxes[..., 2] / 2) & (z < .02)
                 ever |= (prior & support).any(1)
                 prior = support
                 peaks = torch.maximum(peaks, data.root_pos_w[:, 0] - raw.scene.env_origins[:, 0])
                 base = data.root_pos_w - raw.scene.env_origins
                 # 不计初始落地、重置帧和掉落后的空转。用动作执行前的目标检查实际抬腿。
                 moving = active & (base[:, 0] > .08) & (base[:, 0] < 2.95) & (feet[:, :, 2].amin(1) > .18)
-                loaded = cmd.loaded()
                 raised = (feet[:, :, 2] > .2965) & ~loaded
                 swing = raised.any(1) & moving
                 launch = cmd.target[:, :4].bool() & ~requested
@@ -106,8 +118,11 @@ def benchmark(runner, seed, rounds=2):
                     seen[2, rows, before] |= valid & hit & loaded.all(1)
                     seen[3, rows, before] |= valid & (cmd.plan.index > before)
                     releases.scatter_add_(0, cmd.plan.index.clamp_max(15), issued.long())
-                # 支撑需在实体顶面上承重。固定六桩的合格回合还要求每次抬腿与指令一致。
+                # 固定六桩按实体顶面几何贴地评分，并检查每次抬腿与指令一致。
                 bearing = loaded & (support.any(2) | on_platform.any(2))
+                if fixed:
+                    faults[0].index_add_(0, phase, (swing[:, None] & raised & ~requested).long())
+                    faults[1].index_add_(0, phase, (swing[:, None] & ~bearing & ~raised).long())
                 swung |= swing
                 violated |= swing & ((raised.sum(1) != 1) | (bearing.sum(1) < 3) | (raised != requested).any(1))
                 violated |= issued & ~loaded.all(1)
@@ -121,10 +136,16 @@ def benchmark(runner, seed, rounds=2):
                 high |= in_zone & (feet[:, :, 2].amax(1) > .39)
                 if r == 0 and step % 10 == 0 and active[0]:
                     trace = torch.cat((data.root_pos_w[0] - raw.scene.env_origins[0], cmd.target[0],
-                                       feet[0, :, 0], feet[0, :, 2], cmd.loaded()[0])).tolist()
+                                       feet[0, :, 0], feet[0, :, 2], loaded[0])).tolist()
                     print("[回放]", step, [round(v, 3) for v in trace], flush=True)
                 if step % 10 == 0 and not active.any():
                     break
+            elapsed = step + 1
+            if full_flat:
+                while elapsed < raw.max_episode_length and flat_active.any():
+                    obs, _, _, _ = env.step(policy(obs))
+                    elapsed += 1
+            flat_steps.append(elapsed)
             raw._reset_idx = original
             if active.any():
                 raise RuntimeError("评估回合未结束")
@@ -142,7 +163,12 @@ def benchmark(runner, seed, rounds=2):
     passed, bottom, stones, distance, left, goal, first, middle, drift, high = records.cpu().T
     gait = dict(zip(("moving", "swing", "multi_lift", "swing_under_three", "off_target_lift",
                      "issued", "issued_unsettled", "under_three"), counts.tolist()))
-    return dict(rr_support_frames=rr_support.tolist(), step_stats=dict(zip(("raised", "hit", "all_loaded", "confirmed", "settled"), milestones.tolist())),
+    tilt, timeout, other = flat_counts.tolist()
+    flat_total = (raw.num_envs - n) * rounds
+    return dict(flat_episodes=flat_total, flat_observed_steps=flat_steps, flat_bad_orientation=tilt,
+                flat_other_failures=other, flat_timeouts=timeout, flat_survived=flat_total-tilt-other,
+                off_target_by_step_leg=faults[0].tolist(), missing_support_by_step_leg=faults[1].tolist(),
+                rr_support_frames=rr_support.tolist(), step_stats=dict(zip(("raised", "hit", "all_loaded", "confirmed", "settled"), milestones.tolist())),
                 step_releases=releases.tolist(), single_swing_passed=int(qualified[0]),
                 all_steps_lifted_passed=int(qualified[1]), all_steps_clean_passed=int(qualified[2]),
                 gait_frames=gait, seed=seed, episodes=total, passed=int(passed.sum()), rate=passed.mean().item(),

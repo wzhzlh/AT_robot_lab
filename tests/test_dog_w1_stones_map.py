@@ -1,6 +1,5 @@
-"""图纸尺寸、碰撞网格、地图裁剪与雷达张量契约的回归测试，在 Isaac Lab 环境中运行。"""
+"""图纸尺寸、碰撞网格、静态地图与无测力支撑判定的回归测试，在 Isaac Lab 环境中运行。"""
 
-import math
 import unittest
 from types import SimpleNamespace
 
@@ -13,6 +12,59 @@ from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1 imp
 
 
 class DrawingTests(unittest.TestCase):
+    def test_force_free_config_is_local_to_fixed_stones(self):
+        from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.flat_env_cfg import (
+            ATDogDogW1FlatEnvCfg,
+        )
+        from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.stones_residual import (
+            ResidualStonesEnvCfg,
+        )
+
+        fixed = ResidualStonesEnvCfg()
+        self.assertIsNone(fixed.scene.contact_forces)
+        self.assertFalse(fixed.scene.robot.spawn.activate_contact_sensors)
+        self.assertIsNone(fixed.terminations.illegal_contact)
+        for term in (fixed.rewards.feet_contact, fixed.rewards.feet_contact_without_cmd, fixed.rewards.feet_slide):
+            self.assertIsNone(term.params["sensor_cfg"])
+        flat = ATDogDogW1FlatEnvCfg()
+        # 纯平地最终配置关闭轮速方差项，区别于共享的初始奖励配置。
+        self.assertIsNone(flat.rewards.wheel_vel_variance)
+        self.assertTrue(flat.scene.robot.spawn.activate_contact_sensors)
+        self.assertIsNotNone(flat.scene.contact_forces)
+        self.assertEqual(flat.rewards.feet_contact.params["sensor_cfg"].name, "contact_forces")
+
+    def test_support_without_contact_sensor(self):
+        from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.stones_fixed import (
+            FixedStonesCommand, FixedStonesEnvCfg,
+        )
+
+        origins = torch.tensor([[3., -2., .5], [-3., 1., .2]])
+        feet = torch.tensor([[[.05, 0., .278], [.15, 0., .2765], [0., 0., .29], [0., 0., .2765]],
+                             [[.6, 0., .0765], [0., 0., .2765], [0., 0., .0765], [0., 0., .075]]])
+        quat = torch.tensor([.5**.5, .5**.5, 0., 0.]).repeat(2, 4, 1)
+        data = SimpleNamespace(body_pos_w=feet + origins[:, None], body_link_lin_vel_w=torch.zeros_like(feet),
+                               body_quat_w=quat)
+        data.body_link_lin_vel_w[0, 3, 2] = -.2
+        data.body_link_lin_vel_w[1, 2, 2] = .2
+        # 第二个盒子已经沉到地面以下，不能支撑位于空隙中的轮子。
+        box = torch.tensor([[[0., 0., .2, 0., .2], [.15, 0., .2, -2., -1.8]]]).expand(2, -1, -1)
+        env = SimpleNamespace(scene=SimpleNamespace(env_origins=origins), cfg=FixedStonesEnvCfg())
+        vertices = torch.tensor([[0., -.07876, 0.], [0., -.0762, .013], [.070, 0., 0.]])
+        cmd = SimpleNamespace(robot=SimpleNamespace(data=data), feet=[0, 1, 2, 3], _env=env,
+                              wheel_hulls=vertices.repeat(4, 1, 1), world_up=torch.tensor([0., 0., 1.]),
+                              flat=torch.tensor([False, True]), box=box)
+        self.assertEqual(FixedStonesCommand.loaded(cmd).tolist(),
+                         [[True, False, False, False], [True, False, False, True]])
+        # 相同轮轴方向下，轮子转动四分之一圈会改变多面体的最低点。
+        quat[0, 0] = torch.tensor([.5, .5, -.5, .5])
+        self.assertFalse(FixedStonesCommand.loaded(cmd)[0, 0])
+        quat[0, 0] = quat[0, 1]
+        # 轮轴竖直分量为 -0.6 时，较低的胎肩在轮轴下方约 68.8 mm。
+        data.body_pos_w[0, 0, 2] = origins[0, 2] + .2688
+        self.assertFalse(FixedStonesCommand.loaded(cmd)[0, 0])
+        quat[0, 0] = torch.tensor([.2**.5, .8**.5, 0., 0.])
+        self.assertTrue(FixedStonesCommand.loaded(cmd)[0, 0])
+
     def test_collision_and_raster_match_drawing(self):
         meshes, origin = terrain.stones_mesh(1., SimpleNamespace(size=(8., 8.)))
         blocks = np.array([mesh.bounds for mesh in meshes[1:]])
@@ -31,34 +83,6 @@ class DrawingTests(unittest.TestCase):
         for lo, hi in blocks:
             inside |= ((xy > lo[:2]) & (xy < hi[:2])).all(axis=-1)
         np.testing.assert_allclose(obs.StonesMap("cpu").full.numpy(), .2 * inside)
-
-    def test_yaw_crop_centers_and_flat(self):
-        m = obs.StonesMap("cpu")
-        xy = torch.tensor([layout.STONE_XY[0]] * 3)
-        yaw = torch.tensor([0., math.pi / 2, 0.])
-        base = torch.tensor([.5, .5, .3])
-        flat = torch.tensor([False, False, True])
-        centers = m.body_centers(xy, yaw, base, flat)
-        torch.testing.assert_close(centers[0, 1], torch.tensor([.3, -.4, -.4]))
-        torch.testing.assert_close(centers[1, 1], torch.tensor([-.4, -.3, -.4]))
-        self.assertFalse(centers[2].any())
-        heights = m.crop(xy, yaw, base, flat).reshape(-1, *layout.LOCAL_SHAPE)
-        # 第一桩中心附近和第二桩中心附近均能从裁剪图恢复桩顶高程。
-        torch.testing.assert_close(heights[0, 8, 10], torch.tensor(-.3))
-        torch.testing.assert_close(heights[0, 14, 2], torch.tensor(-.3))
-        torch.testing.assert_close(heights[1, 14, 2], torch.tensor(-.5))
-        torch.testing.assert_close(heights[2], torch.full(layout.LOCAL_SHAPE, -.3))
-
-    def test_lidar_missing_cells(self):
-        z = torch.zeros(1, 48, 48)
-        z[0, 0, :3] = torch.tensor([-.34, float("nan"), float("inf")])
-        valid = torch.ones_like(z, dtype=torch.bool)
-        valid[0, 0, 3] = False
-        packed = layout.lidar_elevation_tensor(z, valid)
-        self.assertEqual(packed.shape, (1, 2, 48, 48))
-        torch.testing.assert_close(packed[0, :, 0, :5], torch.tensor([[-.34, 0, 0, 0, 0], [1, 0, 0, 0, 1]]))
-        with self.assertRaises(ValueError):
-            layout.lidar_elevation_tensor(z[:, :32, :20])
 
     def test_planner_roll_swing_and_stop(self):
         from robot_lab.tasks.manager_based.locomotion.velocity.config.wheeled.dog_w1.stones_planner import (

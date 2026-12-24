@@ -43,7 +43,7 @@ class DogW1ConfigTest(unittest.TestCase):
         configs = self.asset_cfg()
         cfg = configs["AT_DOG_W1_CFG"]
         urdf = ET.parse(ASSET / "urdf/dog_w1.urdf").getroot()
-        joints = urdf.findall("joint")
+        joints = [joint for joint in urdf.findall("joint") if joint.get("type") != "fixed"]
         self.assertEqual(len(joints), 16)
         self.assertTrue(cfg.spawn.asset_path.endswith("dog_w1/urdf/dog_w1.urdf"))
         self.assertEqual(cfg.init_state.pos, (0.0, 0.0, 0.35))
@@ -77,7 +77,7 @@ class DogW1ConfigTest(unittest.TestCase):
             self.assertEqual(vars(cfg.actuators[key]), expected)
             self.assertIsNot(cfg.actuators[key], actuator)
 
-    def test_tasks_and_runners_have_no_robot_task_inheritance(self):
+    def test_tasks_and_runners_only_inherit_from_same_robot(self):
         for path in TASK.rglob("*.py"):
             tree = ast.parse(path.read_text())
             for node in ast.walk(tree):
@@ -86,8 +86,8 @@ class DogW1ConfigTest(unittest.TestCase):
                                      or "config.quadruped.atdog" in (node.module or ""), str(path))
                 if isinstance(node, ast.ClassDef):
                     for base in node.bases:
-                        if "Wall" not in node.name:
-                            self.assertFalse(ast.unparse(base).startswith("ATDog"), (path, node.name))
+                        if ast.unparse(base).startswith("ATDog"):
+                            self.assertTrue(ast.unparse(base).startswith("ATDogDogW1"), (path, node.name))
 
     def test_phase_first_actor_and_critic_teacher_slices(self):
         widths = {"phase": 2, "base_lin_vel": 3, "base_ang_vel": 3, "projected_gravity": 3,
@@ -160,7 +160,7 @@ class DogW1ConfigTest(unittest.TestCase):
                     self.assertIn(cls, definitions)
         self.assertEqual(set(registrations), {
             f"RobotLab-Isaac-Velocity-{terrain}-ATDog-DogW1-v0"
-            for terrain in ("Flat", "Rough", "Slope", "Sand", "Stairs", "Tires", "Wall")})
+            for terrain in ("Flat", "Rough", "Slope", "Sand", "Stairs", "Tires", "Wall", "Gap", "Stones", "StonesResidual")})
 
     def test_wheel_angles_masked_after_reordering_joints(self):
         tree = ast.parse((TASK / "observations.py").read_text())

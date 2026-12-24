@@ -34,12 +34,15 @@ class ParkingSlipTest(unittest.TestCase):
     def test_wheel_drive_parks_with_only_a_velocity_target(self):
         tree = ast.parse((TASK / "actions.py").read_text())
         tree.body = [n for n in tree.body if getattr(n, "name", "") == "DogW1WheelVelocityAction"]
-        self.ns["JointVelocityAction"] = object
+        self.ns["JointVelocityAction"] = self.ns["ManagerTermBase"]
         exec(compile(tree, "actions.py", "exec"), self.ns)
-        drive = self.ns["DogW1WheelVelocityAction"]()
-        drive._env = make_env()
+        cfg = SimpleNamespace(command_name="base_velocity", translation_threshold=.05, yaw_threshold=.05,
+                              stone_max_wheel_speed=None)
+        env = make_env()
+        drive = self.ns["DogW1WheelVelocityAction"](cfg, env)
+        drive._env = env
         drive._env.command[0] = 0.
-        drive.cfg = SimpleNamespace(command_name="base_velocity", translation_threshold=.05, yaw_threshold=.05)
+        drive.cfg = cfg
         drive._joint_ids = [0, 1]
         drive.processed_actions = torch.tensor([[1., -2.], [3., -4.]])
         targets = []

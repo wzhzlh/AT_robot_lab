@@ -10,23 +10,20 @@ from torch.distributions import Normal
 from .him_estimator import HIMEstimator, get_activation
 
 
-class LidarTargetEncoder(nn.Module):
-    """仅对地图卷积，固定桩顶坐标与单步落点直接传给策略。"""
+class StaticMapEncoder(nn.Module):
+    """全图每批编码一次，桩顶常量、机身定位和规划器目标直接拼接。"""
 
-    def __init__(self, channels, shape, latent, plan):
+    def __init__(self, elevation, centers, latent, plan):
         super().__init__()
-        self.plan = plan
-        self.cnn = nn.Sequential(
-            nn.Unflatten(1, (channels, *shape)),
-            nn.Conv2d(channels, 16, 3, 2, 1), nn.ELU(),
-            nn.Conv2d(16, 32, 3, 2, 1), nn.ELU(),
-            nn.Conv2d(32, 64, 3, 2, 1), nn.ELU(),
-            nn.Flatten(), nn.Linear(64 * (shape[0] // 8) * (shape[1] // 8), latent - plan),
-            nn.LayerNorm(latent - plan), nn.ELU(),
-        )
+        self.register_buffer("elevation", elevation.clone())
+        self.register_buffer("centers", centers.reshape(1, -1).clone())
+        self.projection = nn.Linear(elevation.numel(), latent - 5 - centers.numel() - plan, bias=False)
 
-    def forward(self, x):
-        return torch.cat((self.cnn(x[:, :-self.plan]), x[:, -self.plan:]), dim=1)
+    def forward(self, x: torch.Tensor):
+        # 有效定位的航向单位向量不可能全零，平地只保留本体输入。
+        enabled = (x[:, 3:5] != 0).any(1, keepdim=True)
+        features = torch.nn.functional.elu(self.projection(self.elevation.reshape(1, -1)))
+        return torch.cat((features * enabled, x[:, :5], self.centers * enabled, x[:, 5:]), 1)
 
 
 class HIMActorCritic(nn.Module):
@@ -52,13 +49,11 @@ class HIMActorCritic(nn.Module):
         estimator_target_slices: tuple[tuple[int, int], ...] | None = None,
         actor_current_frame: str = "first",
         terrain_scan_slice: tuple[int, int] | None = None,
-        terrain_centers_slice: tuple[int, int] | None = None,
         terrain_plan_slice: tuple[int, int] | None = None,
         terrain_latent_dim: int = 32,
-        terrain_map_shape: tuple[int, int] = (32, 20),
-        terrain_center_count: int = 6,
-        terrain_plan_dim: int = 12,
-        terrain_channels: int = 1,
+        terrain_map_shape: tuple[int, int] = (86, 24),
+        terrain_plan_dim: int = 8,
+        static_terrain: tuple[torch.Tensor, torch.Tensor] | None = None,
         **_: object,
     ):
         super().__init__()
@@ -92,31 +87,21 @@ class HIMActorCritic(nn.Module):
         self.num_latent = int(estimator_encoder_hidden_dims[-1])
         activation_layer = get_activation(activation)
         self.terrain_scan_slice = None if terrain_scan_slice is None else tuple(terrain_scan_slice)
-        self.terrain_centers_slice = None if terrain_centers_slice is None else tuple(terrain_centers_slice)
         self.terrain_plan_slice = None if terrain_plan_slice is None else tuple(terrain_plan_slice)
         self.terrain_latent_dim = int(terrain_latent_dim) if self.terrain_scan_slice is not None else 0
         self.terrain_plan_dim = int(terrain_plan_dim) if self.terrain_scan_slice is not None else 0
         if self.terrain_scan_slice is not None:
             start, stop = self.terrain_scan_slice
             if (not (0 <= start < stop <= num_critic_obs)
-                    or self.terrain_centers_slice is None or self.terrain_plan_slice is None):
+                    or self.terrain_plan_slice is None):
                 raise ValueError(f"Invalid terrain_scan_slice={self.terrain_scan_slice} for critic dim {num_critic_obs}.")
             self.terrain_map_shape = tuple(terrain_map_shape)
-            self.terrain_center_count = terrain_center_count
             scan_dim = stop - start
-            center_start, center_stop = self.terrain_centers_slice
             plan_start, plan_stop = self.terrain_plan_slice
-            if (scan_dim != terrain_channels * self.terrain_map_shape[0] * self.terrain_map_shape[1]
-                    or center_stop - center_start != terrain_center_count * 3
+            if (static_terrain is None or scan_dim != 5
                     or plan_stop - plan_start != self.terrain_plan_dim):
-                raise ValueError("教师观测宽度必须符合局部高程、桩中心和足端计划的配置。")
-            self.terrain_channels = terrain_channels
-            self.terrain_encoder = LidarTargetEncoder(
-                terrain_channels, self.terrain_map_shape, self.terrain_latent_dim, 3 * terrain_center_count + self.terrain_plan_dim
-            ) if terrain_channels > 1 else nn.Sequential(
-                nn.Linear(scan_dim + terrain_center_count * 3 + self.terrain_plan_dim, 128), activation_layer,
-                nn.Linear(128, self.terrain_latent_dim), activation_layer,
-            )
+                raise ValueError("地形观测宽度必须符合地图、桩中心和足端计划的配置。")
+            self.terrain_encoder = StaticMapEncoder(*static_terrain, self.terrain_latent_dim, self.terrain_plan_dim)
         else:
             self.terrain_encoder = None
 
@@ -144,10 +129,10 @@ class HIMActorCritic(nn.Module):
                 actor_layers.extend([nn.Linear(hidden_dim, actor_hidden_dims[idx + 1]), activation_layer])
         self.actor = nn.Sequential(*actor_layers)
 
-        self.compact_terrain = terrain_channels > 1
+        self.compact_terrain = self.terrain_encoder is not None
         if self.compact_terrain:
-            if stop != center_start or center_stop != plan_start or plan_stop != num_critic_obs:
-                raise ValueError("雷达图、桩顶坐标和单步目标必须连续排列在本体观测后")
+            if stop != plan_start or plan_stop != num_critic_obs:
+                raise ValueError("地形观测和单步目标必须连续排列在本体观测后")
             num_critic_obs = start + self.terrain_latent_dim
         critic_layers: list[nn.Module] = []
         critic_layers.extend([nn.Linear(num_critic_obs, critic_hidden_dims[0]), activation_layer])
@@ -209,14 +194,9 @@ class HIMActorCritic(nn.Module):
         inputs = [self._current_frame(obs_history), pred_vel, latent]
         if self.terrain_encoder is not None:
             if critic_observations is None:
-                raise ValueError("Terrain-aware HIM actor requires critic observations with the teacher scan.")
-            start, stop = self.terrain_scan_slice
-            center_start, center_stop = self.terrain_centers_slice
-            plan_start, plan_stop = self.terrain_plan_slice
-            terrain = torch.cat((critic_observations[:, start:stop],
-                                 critic_observations[:, center_start:center_stop],
-                                 critic_observations[:, plan_start:plan_stop]), dim=-1)
-            inputs.append(self.terrain_encoder(terrain))
+                raise ValueError("静态地图策略需要定位和单步目标。")
+            start = self.terrain_scan_slice[0]
+            inputs.append(self.terrain_encoder(critic_observations[:, start:]))
         return torch.cat(inputs, dim=-1)
 
     def _current_frame(self, obs_history: torch.Tensor) -> torch.Tensor:

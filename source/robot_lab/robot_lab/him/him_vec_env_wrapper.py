@@ -532,11 +532,11 @@ class HIMVecEnvWrapper:
     def _infer_teacher_target_slices(self) -> tuple[tuple[int, int], ...]:
         missing = [name for name in self.teacher_target_terms if name not in self.critic_term_slices]
         if missing:
-            raise ValueError(f"HIM teacher target terms missing from critic observations: {missing}")
+            raise ValueError(f"HIM estimator target terms missing from critic observations: {missing}")
         slices = tuple(self._term_slice(self.critic_term_slices, name) for name in self.teacher_target_terms)
         target_dim = sum(stop - start for start, stop in slices)
         if target_dim <= 0 or (not self.explicit_teacher_target_terms and target_dim != self.num_one_step_obs):
-            raise ValueError(f"HIM teacher target must be {self.num_one_step_obs}-D, got {target_dim}-D.")
+            raise ValueError(f"HIM estimator target must be {self.num_one_step_obs}-D, got {target_dim}-D.")
         return slices
 
     @staticmethod

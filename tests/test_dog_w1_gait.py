@@ -352,7 +352,7 @@ class DogW1GaitTest(unittest.TestCase):
         contact.clock.phase[:] = .775
         contact.clock._last_step[:] = self.env.common_step_counter
         for turn in ([0., .4, 0.], [0., 0., .4]):
-            self.env.command[:] = [[-.4, 0., 0.], turn]
+            self.env.command[:] = torch.tensor([[-.4, 0., 0.], turn])
             self.assertClose(contact(self.env, self.sensor, **PARAMS, stance_ratio=.55,
                                      contact_smoothing=0., centered=True, lateral_gait_threshold=.05), [1., 0.])
             result = lift(self.env, self.asset, **PARAMS, stance_ratio=.55, swing_height=.11,
@@ -423,10 +423,14 @@ class DogW1GaitTest(unittest.TestCase):
                                  rewards.phase_swing_clearance.params["foot_radius"])
                 self.assertIs(rewards.feet_slide.func, self.ns["wheel_ground_slip"])
                 self.assertIs(rewards.wheel_vel_zero_cmd_l2.func, self.ns["stationary_wheel_velocity"])
-                self.assertEqual(rewards.wheel_vel_variance.weight, 0.)
+                # 此处只调用共享的奖励构造函数。纯平地在 __post_init__ 最后单独清零。
+                self.assertEqual(rewards.wheel_vel_variance.weight, -10.)
 
             self.assertIs(rewards.feet_contact_without_cmd.func, self.ns["standing_contact"])
-            self.assertLess(rewards.phase_swing_clearance.weight, 0.)
+            if terrain == "flat":
+                self.assertEqual(rewards.phase_swing_clearance.weight, 0.)
+            else:
+                self.assertLess(rewards.phase_swing_clearance.weight, 0.)
             for key in PARAMS:
                 self.assertEqual(rewards.feet_contact.params[key], PARAMS[key])
                 self.assertEqual(rewards.phase_swing_clearance.params[key], PARAMS[key])

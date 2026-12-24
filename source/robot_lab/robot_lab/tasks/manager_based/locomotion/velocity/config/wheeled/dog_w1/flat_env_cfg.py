@@ -449,7 +449,7 @@ class ATDogDogW1FlatEnvCfg(LocomotionVelocityRoughEnvCfg):
         flat_configure_rewards(self)
 
         # If the weight of rewards is 0, set rewards to None
-        if self.__class__.__name__ in {"ATDogDogW1FlatEnvCfg", "ATDogDogW1StonesFlatEnvCfg"}:
+        if self.__class__.__name__ == "ATDogDogW1FlatEnvCfg":
             self.commands.base_velocity.class_type = DogW1FlatVelocityCommand
             self.phase_only_when_stepping = True
             # 停车只发零速度目标，不叠加任何上层保持力矩。
