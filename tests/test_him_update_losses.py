@@ -30,6 +30,36 @@ PPO = load("him_ppo").HIMPPO
 
 
 class LossLoggingTests(unittest.TestCase):
+    def test_timeout_only_bootstraps_selected_environments(self):
+        ppo = PPO.__new__(PPO)
+        ppo.device = "cpu"
+        ppo.gamma = .5
+        ppo.actor_critic = types.SimpleNamespace(reset=lambda dones: None)
+        ppo.transition = types.SimpleNamespace(values=torch.tensor([[float("nan")], [4.]]), clear=lambda: None)
+        ppo.storage = types.SimpleNamespace(add_transitions=lambda transition: None)
+        ppo.process_env_step(torch.ones(2), torch.ones(2), {"time_outs": torch.tensor([0, 1])},
+                             torch.zeros(2, 1), torch.zeros(2, dtype=torch.bool))
+        torch.testing.assert_close(ppo.transition.rewards, torch.tensor([1., 3.]))
+
+    def test_terminal_bootstrap_and_invalid_reward(self):
+        ppo = PPO.__new__(PPO)
+        ppo.device = "cpu"
+        ppo.gamma = ppo.lam = 1.0
+        ppo.actor_critic = types.SimpleNamespace(evaluate=torch.nn.Identity())
+        ppo.init_storage(2, 2, [1], [1], [1])
+        storage = ppo.storage
+        storage.rewards.fill_(1.)
+        storage.dones[1, 0] = 1
+        ppo.compute_returns(torch.tensor([[float("nan")], [2.]]))
+        torch.testing.assert_close(storage.returns.squeeze(-1), torch.tensor([[2., 4.], [1., 3.]]))
+        self.assertTrue(torch.isfinite(storage.advantages).all())
+        storage.rewards[1, 1] = float("inf")
+        storage.dones[0, 1] = 1
+        ppo.compute_returns(torch.zeros(2, 1))
+        self.assertEqual(storage.returns[0, 1].item(), 1.)
+        with self.assertRaisesRegex(FloatingPointError, "奖励.*step=1 env=1"):
+            ppo.update()
+
     def test_value_normalizer_round_trips_and_keeps_raw_critic_interface(self):
         actor = Actor(num_actor_obs=5, num_one_step_obs=5, num_critic_obs=8, num_actions=2,
                       actor_hidden_dims=(8,), critic_hidden_dims=(8,),

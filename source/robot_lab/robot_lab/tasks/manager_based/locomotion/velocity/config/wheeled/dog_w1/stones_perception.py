@@ -4,7 +4,7 @@ from .stones_planner import StonesPlanner, CLEARANCE
 from .stones_layout import STONE_XY, HEIGHT
 
 
-# 起台中心为水平原点，z 为支撑顶面高度，单位为米。
+# plum_piles 为水平原点，z 为支撑顶面高度，单位为米。
 FIXED_TOPS = tuple((x, y, HEIGHT) for x, y in STONE_XY)
 
 

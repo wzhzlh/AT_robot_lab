@@ -32,7 +32,8 @@ def benchmark(runner, seed, rounds=2, full_flat=False):
     try:
         for r in range(rounds):
             obs, _ = env.reset()
-            assert torch.allclose(cmd.box[group, 1, 0], torch.full_like(cmd.speed[group], 3.1))
+            assert (cmd.box[group, 0, 0] == .20).all() and (cmd.box[group, 1, 0] == 2.90).all()
+            assert (cmd.box[group, :2, 2] == .80).all()
             assert (cmd.box[group, 8:14, 4] == .2).all()
             if hasattr(cmd, "centers"):
                 assert (cmd.box[group, 8:14, 2] == .20).all()
@@ -97,7 +98,7 @@ def benchmark(runner, seed, rounds=2, full_flat=False):
                 peaks = torch.maximum(peaks, data.root_pos_w[:, 0] - raw.scene.env_origins[:, 0])
                 base = data.root_pos_w - raw.scene.env_origins
                 # 不计初始落地、重置帧和掉落后的空转。用动作执行前的目标检查实际抬腿。
-                moving = active & (base[:, 0] > .08) & (base[:, 0] < 2.95) & (feet[:, :, 2].amin(1) > .18)
+                moving = active & (base[:, 0] > cmd.box[:, 0, 0] + .08) & (base[:, 0] < 2.95) & (feet[:, :, 2].amin(1) > .18)
                 raised = (feet[:, :, 2] > .2965) & ~loaded
                 swing = raised.any(1) & moving
                 launch = cmd.target[:, :4].bool() & ~requested

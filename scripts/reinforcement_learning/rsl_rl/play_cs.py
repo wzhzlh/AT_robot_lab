@@ -127,6 +127,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # grab task name for checkpoint path
     task_name = args_cli.task.split(":")[-1]
+    dog_w1_flat = task_name == "RobotLab-Isaac-Velocity-Flat-ATDog-DogW1-v0"
 
     # override configurations with non-hydra CLI arguments
     agent_cfg: RslRlBaseRunnerCfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
@@ -168,9 +169,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env_cfg.events.randomize_rigid_body_material.params["static_friction_range"] = (1.0, 1.0)
     env_cfg.events.randomize_rigid_body_material.params["dynamic_friction_range"] = (1.0, 1.0)
     env_cfg.events.randomize_rigid_body_material.params["restitution_range"] = (0.5, 0.5)
-    env_cfg.commands.base_velocity.ranges.lin_vel_x = (-2.0, 2.0)
-    env_cfg.commands.base_velocity.ranges.lin_vel_y = (-2.0, 2.0)
-    env_cfg.commands.base_velocity.ranges.ang_vel_z = (-1.5, 1.5)
+    if not dog_w1_flat:
+        env_cfg.commands.base_velocity.ranges.lin_vel_x = (-2.0, 2.0)
+        env_cfg.commands.base_velocity.ranges.lin_vel_y = (-2.0, 2.0)
+        env_cfg.commands.base_velocity.ranges.ang_vel_z = (-1.5, 1.5)
     env_cfg.curriculum.terrain_levels = None
     env_cfg.curriculum.command_levels = None
     env_cfg.terminations.illegal_contact = None
@@ -189,6 +191,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # remove random pushing
     env_cfg.events.randomize_apply_external_force_torque = None
     env_cfg.events.push_robot = None
+    if dog_w1_flat:
+        env_cfg.events.randomize_push_robot = None
     env_cfg.curriculum.command_levels = None
 
     if args_cli.keyboard:
@@ -201,9 +205,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             omega_z_sensitivity=env_cfg.commands.base_velocity.ranges.ang_vel_z[1],
         )
         controller = Se2Keyboard(config)
-        env_cfg.observations.policy.velocity_commands = ObsTerm(
-            func=lambda env: torch.tensor(controller.advance(), dtype=torch.float32).unsqueeze(0).to(env.device),
-        )
+        if not dog_w1_flat:
+            env_cfg.observations.policy.velocity_commands = ObsTerm(
+                func=lambda env: torch.tensor(controller.advance(), dtype=torch.float32).unsqueeze(0).to(env.device),
+            )
 
     # specify directory for logging experiments
     log_root_path = PROJECT_ROOT / "logs" / "rsl_rl" / agent_cfg.experiment_name
@@ -233,6 +238,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
+    if dog_w1_flat and args_cli.keyboard:
+        env.unwrapped.command_manager.get_term("base_velocity").keyboard = controller
 
     # convert to single-agent instance if required by the RL algorithm
     if isinstance(env.unwrapped, DirectMARLEnv):

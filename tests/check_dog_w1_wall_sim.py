@@ -24,7 +24,9 @@ try:
         height = cfg.wall_height
         assert cfg.scene.WallFront.spawn.size == (cfg.wall_thickness, cfg.wall_length, height)
         assert cfg.scene.WallFront.init_state.pos == (cfg.wall_x, 0., height / 2)
-        assert cfg.rewards.phase_swing_clearance is None
+        assert getattr(cfg.rewards, "phase_swing_clearance", None) is None
+        assert cfg.observations.policy.phase is cfg.observations.critic.phase is None
+        assert agent.policy.num_one_step_obs == 57
         wrench = cfg.events.randomize_apply_external_force_torque
         assert wrench is not None and wrench.mode == "reset"
         assert wrench.params["force_range"] == (-5.0, 5.0)
@@ -50,28 +52,30 @@ try:
         assert cfg.scene.wall_contact_base.filter_prim_paths_expr == ["{ENV_REGEX_NS}/WallFront"]
         cfg.from_dict(cfg.to_dict())
         cfg.seed = 42
-        cfg.scene.num_envs = 12
+        cfg.scene.num_envs = 20
         cfg.commands.base_velocity.debug_vis = False
         cfg.episode_length_s = 0.2
         cfg.sim.device = args.device
         cfg.observations.policy.history_length = 6
         cfg.observations.policy.flatten_history_dim = True
         align_him_critic_observations(cfg, agent)
-        env = HIMVecEnvWrapper(gym.make(task, cfg=cfg), clip_actions=100., num_one_step_obs=59,
+        env = HIMVecEnvWrapper(gym.make(task, cfg=cfg), clip_actions=100., num_one_step_obs=agent.policy.num_one_step_obs,
                               history_order=agent.policy.history_order,
                               estimator_target_term_names=agent.policy.estimator_target_term_names)
         try:
-            assert (env.num_obs, env.num_privileged_obs, env.num_actions) == (354, 74, 16)
+            assert (env.num_obs, env.num_privileged_obs, env.num_actions) == (342, 72, 16)
+            env.reset()
             logged_wall_rates = set()
             seen = set()
             for _ in range(50):
-                _, rewards, _, extras = env.step(torch.zeros(12, 16, device=env.device))
+                _, rewards, _, extras = env.step(torch.zeros(20, 16, device=env.device))
                 assert torch.isfinite(rewards).all()
                 command = env.unwrapped.command_manager.get_term("base_velocity")
                 wall = command.wall_episode
+                assert wall.sum() == 13
                 local_z = env.unwrapped.scene["WallFront"].data.root_pos_w[:, 2] - env.unwrapped.scene.env_origins[:, 2]
-                assert torch.allclose(local_z[wall], torch.full_like(local_z[wall], height / 2))
-                assert (local_z[~wall] < -height).all()
+                assert torch.allclose(local_z[wall], height / 2 + command.wall_offset[wall, 1], atol=1e-5)
+                assert (local_z[~wall] < -height / 2).all()
                 for name, mask in (("wall", wall), ("lateral", command.command[:, 1] != 0),
                                    ("turn", ~wall & (command.command[:, 2] != 0)),
                                    ("roll", ~wall & (command.command[:, 0] > 0)),
@@ -79,14 +83,14 @@ try:
                     if mask.any():
                         seen.add(name)
                 assert (command.command[command.is_standing_env] == 0).all()
-                assert ((command.command[~wall] != 0).sum(dim=1) <= 1).all()
+                assert not ((command.command[~wall, 0] != 0) & (command.command[~wall, 1] != 0)).any()
                 logged_wall_rates.update(k for k in extras.get("log", {}) if k.startswith("Metrics/wall/"))
                 state = env.unwrapped.reward_manager.get_term_cfg("wall_response_hip").func
                 assert torch.isfinite(state.values["slip"]).all()
                 assert env.unwrapped.scene.sensors["wall_contact_base"].data.force_matrix_w is not None
             assert seen == {"wall", "lateral", "turn", "roll", "idle"}, seen
             assert len(logged_wall_rates) == 7, logged_wall_rates
-            assert agent.to_dict()["training_start_min_std"] == 0.25
+            assert agent.to_dict()["training_start_min_std"] is None
             print("WALL_OK", terrain, flush=True)
         finally:
             env.close()

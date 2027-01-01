@@ -48,6 +48,7 @@ class Model(nn.Module):
 def runner(c):
     r = Runner.__new__(Runner)
     r.device = 'cpu'
+    r.cfg = {}
     model = Model(sum(term['dim'] for term in c['groups']['critic']))
     r.alg = NS(actor_critic=model, optimizer=torch.optim.Adam(list(model.actor.parameters()) + list(model.critic.parameters())))
     r.env = NS(get_observation_contract=lambda **kwargs: copy.deepcopy(c))
@@ -107,6 +108,18 @@ class CriticCheckpointTests(unittest.TestCase):
         _, dst = self.roundtrip(contract(self.old), contract(self.old))
         self.assertTrue(dst.alg.optimizer.state)
 
+    def test_wall_resume_restores_scheduler_learning_rate(self):
+        src, dst = runner(contract(self.small)), runner(contract(self.small))
+        src.alg.optimizer.param_groups[0]['lr'] = 1e-5
+        dst.cfg['resume_learning_rate'] = True
+        dst.alg.learning_rate = 1e-3
+        with tempfile.TemporaryDirectory() as directory:
+            filename = str(Path(directory) / 'model.pt')
+            src.save(filename)
+            dst.load(filename)
+        self.assertEqual(dst.alg.learning_rate, 1e-5)
+        self.assertEqual(dst.alg.optimizer.param_groups[0]['lr'], 1e-5)
+
     def test_checkpoint_rejects_current_frame_change(self):
         src, dst = runner(contract(self.small)), runner(contract(self.small))
         src.alg.actor_critic.actor_current_frame = 'last'
@@ -164,6 +177,34 @@ class CriticCheckpointTests(unittest.TestCase):
         dst = runner(contract(self.small))
         with self.assertRaises(ValueError):
             dst._migrate_critic_input_weights(state, contract(self.old), contract(self.small))
+
+    def test_static_elevation_refresh_only_on_explicit_resume(self):
+        src, dst = runner(contract(self.small)), runner(contract(self.small))
+        for r in (src, dst):
+            encoder = nn.Module()
+            encoder.register_buffer('elevation', torch.zeros(86, 24))
+            encoder.register_buffer('centers', torch.zeros(1, 18))
+            r.alg.actor_critic.terrain_encoder = encoder
+        encoder.elevation[4:20, 4:20] = .2
+        expected = encoder.elevation.clone()
+        dst.current_learning_iteration = 0
+        with tempfile.TemporaryDirectory() as directory:
+            filename = str(Path(directory) / 'model.pt')
+            src.save(filename)
+            with self.assertRaisesRegex(ValueError, 'elevation'):
+                dst.load(filename)
+            with self.assertRaisesRegex(ValueError, 'elevation'):
+                dst.load(filename, refresh_elevation=True, inference=True)
+            dst.load(filename, refresh_elevation=True)
+            torch.testing.assert_close(encoder.elevation, expected)
+            torch.testing.assert_close(dst.alg.actor_critic.actor.weight, src.alg.actor_critic.actor.weight)
+            self.assertEqual(dst.current_learning_iteration, 123)
+            encoder.centers[0, 0] = .1
+            with self.assertRaisesRegex(ValueError, 'centers'):
+                dst.load(filename, refresh_elevation=True)
+            encoder.elevation = torch.zeros(70, 16)
+            with self.assertRaisesRegex(ValueError, 'elevation'):
+                dst.load(filename, refresh_elevation=True)
 
     def test_weights_only_resets_iteration(self):
         src, dst = runner(contract(self.old)), runner(contract(self.small))

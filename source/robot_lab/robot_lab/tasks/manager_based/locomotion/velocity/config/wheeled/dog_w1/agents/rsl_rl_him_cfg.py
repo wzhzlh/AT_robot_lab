@@ -5,6 +5,7 @@ from isaaclab.utils import configclass
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, RslRlPpoAlgorithmCfg
 
 
+from ..gap_layout import SHAPE as GAP_SHAPE
 from ..stones_layout import FULL_SHAPE, STONE_XY
 
 
@@ -33,6 +34,7 @@ class RslRlHimActorCriticCfg(RslRlPpoActorCriticCfg):
 @configclass
 class RslRlHimPPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
     update_value_stats: bool = True
+    joint_grad_clip: bool = False
     estimator_learning_rate = 1.0e-3
     estimator_velocity_loss_coef = 1.0
     estimator_swap_loss_coef = 0.1
@@ -174,10 +176,12 @@ class ATDogDogW1SandHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
 class ATDogDogW1FlatHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
     class_name = "HIMOnPolicyRunner"
     num_steps_per_env = 24
+    policy_terms = ("base_ang_vel", "projected_gravity", "velocity_commands", "joint_pos", "joint_vel", "actions")
     max_iterations = 5000
     save_interval = 100
     experiment_name = "atdog_dog_w1_flat_him"
     policy = RslRlHimActorCriticCfg(
+        num_one_step_obs=57,
         init_noise_std=0.6,
         actor_obs_normalization=False,
         critic_obs_normalization=False,
@@ -234,24 +238,24 @@ class ATDogDogW1TiresHIMRunnerCfg(RslRlOnPolicyRunnerCfg):
 
 @configclass
 class ATDogDogW1WallHIMRunnerCfg(ATDogDogW1FlatHIMRunnerCfg):
-    training_start_min_std = 0.25
+    # 保留旧检查点的腿部探索尺度。
+    training_start_min_std: float | None = None
+    resume_learning_rate = True
     training_start_max_std = 0.5  # 限制探索噪声上限，避免 std 在自适应学习率下涨到 1.0 以上
 
     def __post_init__(self):
         super().__post_init__()
         # 延长采样和优势估计窗口，让后轮越墙、落地的回报能影响更早的抬轮动作。
         self.num_steps_per_env = 32
+        # 旧越墙 Critic 直接预测原始回报，避免动态反归一化反复放大引导值。
+        self.algorithm.update_value_stats = False
+        self.algorithm.joint_grad_clip = True
         self.algorithm.gamma = 0.995
         self.algorithm.lam = 0.97
         self.policy.init_noise_std = 0.4
         self.algorithm.entropy_coef = 0.003
         self.experiment_name = "atdog_dog_w1_wall_him"
         self.max_iterations = 10000
-
-
-@configclass
-class ATDogDogW1GapHIMRunnerCfg(ATDogDogW1RoughHIMRunnerCfg):
-    experiment_name = "atdog_dog_w1_gap"
 
 
 @configclass
@@ -314,3 +318,17 @@ class FixedStonesRunnerCfg(ATDogDogW1RoughHIMRunnerCfg):
         self.algorithm.lam = 0.97
         self.algorithm.entropy_coef = 0.003
         self.algorithm.use_clipped_value_loss = False
+
+
+@configclass
+class ATDogDogW1GapHIMRunnerCfg(FixedStonesRunnerCfg):
+    experiment_name = "atdog_dog_w1_gap"
+    num_steps_per_env = 12
+    save_interval = 200
+    training_start_min_std = .08
+    training_start_max_std = .23
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.policy.terrain_map_shape = GAP_SHAPE
+        self.policy.terrain_latent_dim = 128 + 2 * 3 + 8

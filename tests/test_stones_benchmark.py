@@ -30,7 +30,9 @@ class FakeEnv:
         self.cmd.box[:, 8:14, 0] = torch.arange(6)*.3 + .8
         self.cmd.box[:, 8:14, 1] = torch.tensor([.2, -.2]*3)
         self.cmd.box[:, 8:14, 2] = self.cmd.box[:, 8:14, 4] = .2
-        self.cmd.box[:, 1, 0] = 3.1
+        self.cmd.box[:, 0, 0] = .20
+        self.cmd.box[:, 1, 0] = 2.90
+        self.cmd.box[:, :2, 2] = .80
         self.command_manager = SimpleNamespace(get_term=lambda _: self.cmd)
         self.termination_manager = SimpleNamespace(get_term=lambda _: torch.arange(20) != 2,
                                                    time_outs=torch.arange(20) == 3)
@@ -89,7 +91,6 @@ class TestBenchmark(unittest.TestCase):
         env = FakeEnv()
         cmd = env.cmd
         cmd.centers = cmd.box[:, 8:14, :3].clone()
-        cmd.box[:, 1, 2] = 1.2
         cmd.box[:, 1, 4] = .2
         cmd.plan = SimpleNamespace(index=torch.full((20,), 15), order=torch.tensor([[3, 7]]*16))
         cmd.target[:, 3] = 1.

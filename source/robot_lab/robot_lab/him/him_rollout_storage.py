@@ -85,19 +85,20 @@ class HIMRolloutStorage:
         self.step = 0
 
     def compute_returns(self, last_values: torch.Tensor, gamma: float, lam: float):
-        advantage = 0
+        advantage = torch.zeros_like(last_values)
         for step in reversed(range(self.num_transitions_per_env)):
             if step == self.num_transitions_per_env - 1:
                 next_values = last_values
             else:
                 next_values = self.values[step + 1]
-            next_is_not_terminal = 1.0 - self.dones[step].float()
-            delta = self.rewards[step] + next_is_not_terminal * gamma * next_values - self.values[step]
-            advantage = delta + next_is_not_terminal * gamma * lam * advantage
+            # 终止步切断下一回合的值和优势，避免 0 * NaN 继续传播。
+            terminal = self.dones[step].bool()
+            delta = self.rewards[step] + gamma * next_values.masked_fill(terminal, 0.0) - self.values[step]
+            advantage = delta + gamma * lam * advantage.masked_fill(terminal, 0.0)
             self.returns[step] = advantage + self.values[step]
 
         self.advantages = self.returns - self.values
-        self.advantages = (self.advantages - self.advantages.mean()) / (self.advantages.std() + 1e-8)
+        self.advantages = (self.advantages - self.advantages.mean()) / (self.advantages.std(unbiased=self.advantages.numel() > 1) + 1e-8)
 
     def mini_batch_generator(self, num_mini_batches: int, num_epochs: int = 8):
         batch_size = self.num_envs * self.num_transitions_per_env

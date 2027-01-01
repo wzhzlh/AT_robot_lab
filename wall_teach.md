@@ -1,6 +1,6 @@
 # Wall 任务训练说明
 
-> 文档定位：当前越墙任务详细入口。本项目障碍训练约定为 65% 障碍、35% 平地；当前代码仍为 50% 墙回合，修改前请以代码实际采样为准，不要按旧比例做验收结论。完整索引见 [docs/README.md](docs/README.md)。
+> 越墙任务固定分组，65% 环境越墙，35% 环境平地训练。完整索引见 [docs/README.md](docs/README.md)。
 
 单面正向越墙 + 平地混合指令。墙回合里速度被硬约束，必须靠**针对性抬腿**（轮子继续滚动辅助）完成越墙，平地回合保持轮驱横滚、抬腿横移/转向的既有行为。
 
@@ -11,7 +11,7 @@
 | 内容 | 文件 |
 |---|---|
 | 环境 / 场景 / 奖励权重 | `source/robot_lab/robot_lab/tasks/manager_based/locomotion/velocity/config/wheeled/dog_w1/wall_env_cfg.py` |
-| 速度指令（分阶段 vx） | 同目录 `commands.py`（`DogW1WallVelocityCommand`） |
+| 速度指令与分组 | 同目录 `commands.py`（`DogW1WallVelocityCommand`） |
 | 越墙状态机 | 同目录 `wall_response.py`（`WallContactState`） |
 | 奖励 / 判定函数 | 同目录 `wall_rewards.py` |
 | 注册名 | `RobotLab-Isaac-Velocity-Wall-ATDog-DogW1-v0`（agent：`rsl_rl_him_cfg_entry_point`） |
@@ -32,24 +32,11 @@
 
 ## 3. 指令逻辑（墙回合 vs 平地回合）
 
-每回合**只在 reset 时采样一次**（`resampling_time_range = episode_length+1`），回合内按几何位置实时改写 vx：
+每个环境所属的训练组固定，每次重置时重新采样指令。
 
-- 回合类型：墙 50% / 平地横移 13% / 平地转向 13% / 平地直滚 14% / 零速 10%
-- 墙回合目标速度由三段拼接（`commands.py`）：
-
-```
-approach = clamp((near_face - r - 前轮最前 x) / wall_braking_distance, 0, 1) ** 2   # 1.2 m，平方 ramp
-recovery = clamp((后轮最后 x - far_face - r) / wall_recovery_distance, 0, 1)          # 0.30 m
-vx = climb_speed + (approach_speed - climb_speed) * approach
-                  + (landing_speed - climb_speed) * recovery
-```
-
-| 阶段 | 目标 vx |
-|---|---|
-| 接近 | approach_speed（Flat 采样值，约 0.3–0.7 m/s） |
-| 减速区（离墙 1.2 m 起） | 按平方 ramp 向 `climb_speed` 收敛 |
-| 贴墙 / 爬墙 | `climb_speed` ∈ [0.12, 0.30] m/s |
-| 四轮过墙 | 拉向 `landing_speed = 0.1` m/s |
+- 越墙组的前进速度为 0.12 至 0.30 m/s。接近墙面时降低速度跟踪奖励权重，指令中不写入墙距或越墙阶段。
+- 平地组内横移和转向各占 26%，直滚占 28%，停车占 20%。
+- 直滚时鼓励四轮支撑，横移和转向时按实际离地时长奖励迈步并抑制轮速。越墙时允许受阻轮离地或贴墙滚动，其他轮继续支撑。
 
 **速度硬约束（只作用于墙回合）**：
 
@@ -134,7 +121,7 @@ vx = climb_speed + (approach_speed - climb_speed) * approach
 - `vx > 0.05` 且 base.x ≥ 落地点 + `0.18 m`
 - 当步未触发超速硬容差
 
-注意：该指标的分母是**全部回合**，墙回合只占 50%，所以上限 0.5；看趋势用 `wall_success / 0.5` 归一化。
+每 200 轮回放一次。回放结果 `results.jsonl` 中的 `success_rate` 只统计越墙组各环境的首个回合。训练日志按结束回合统计，不能直接除以并行环境比例。
 
 **失败**：`wall_overspeed`（超硬容差）、`wall_response_failed`（14 s 超时 / 机身顶墙 0.5 s）、`wall_out_of_lane`、`bad_orientation`（倾角 > 1.4 rad）
 
@@ -142,10 +129,11 @@ vx = climb_speed + (approach_speed - climb_speed) * approach
 
 ## 7. 观测 / 动作 / 网络
 
-- Policy 单帧 59 维（phase / ang_vel / gravity / command / joint_pos / joint_vel / action），HIM 历史 6 帧 → **354**
-- Critic 62 维 ×6 = 372（额外有真实线速度等特权信息）
-- 动作 16 维：12 腿位置（scale 灵敏度由 `dog_w1_joint_pos_scale()` 定）+ 4 轮速度（scale 5.0）
-- Actor 看不到墙距与自身线速度——**"还剩多远该减速"只能从 command 的下降里间接推断**，这是指令 ramp 必须提前的直接原因
+- 平地和越墙的策略网络（Actor）每帧 57 维，包括角速度、重力投影、速度指令、关节位置、关节速度和上一动作。HIM 按时间顺序拼接 6 帧，共 342 维。两项任务都没有相位时钟或雷达输入。
+- 价值网络（Critic）使用单帧观测。平地加入真实线速度后为 60 维，越墙额外加入四轮三轴接触力后为 72 维。HIM 估计器监督目标保持 57 维。
+- 动作共 16 维，包括 12 个腿关节位置和 4 个轮速。
+- 从新平地检查点续训越墙时，保留策略、估计器和轮次，新增的 12 列价值网络权重初始化为零，PPO 优化器重新初始化。
+- 梅花桩和沟壑保留 59 维历史格式和地图编码器，使用 `map_pose` 与 `single_target`。不要把这些任务或旧版带相位的平地检查点用于本体越墙续训。
 
 ---
 
@@ -195,7 +183,7 @@ Episode_Reward/wall_lift_hold / wall_response_lift   抬腿主信号
 # 续训（容器内）
 /workspace/isaaclab/isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
   --task=RobotLab-Isaac-Velocity-Wall-ATDog-DogW1-v0 --agent=rsl_rl_him_cfg_entry_point \
-  --num_envs=512 --headless --resume \
+  --num_envs=800 --headless --resume \
   --load_run=<run_name> --checkpoint=model_<iter>.pt --run_name=<new_name>
 
 # 回放观感

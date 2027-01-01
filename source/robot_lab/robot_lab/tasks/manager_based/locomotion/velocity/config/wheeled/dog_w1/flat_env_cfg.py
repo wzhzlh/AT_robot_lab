@@ -25,7 +25,10 @@ from .actions import DogW1PlannedJointPositionActionCfg, DogW1WheelVelocityActio
 from .commands import DogW1FlatVelocityCommand, DogW1VelocityCommand
 from .phase_observations import DogW1Phase
 from .observations import dog_w1_joint_pos_scale, dog_w1_joint_vel_scale, joint_pos_rel_without_wheel
-from .rewards import PhaseContactReward, PhaseSwingClearance, standing_contact, lateral_velocity_error, wheel_ground_slip, stationary_wheel_velocity
+from .rewards import wheel_step_contact, PhaseContactReward, PhaseSwingClearance, standing_contact, lateral_velocity_error, wheel_ground_slip, stationary_wheel_velocity
+
+
+COMMAND_PARAMS = {"command_name": "base_velocity", "translation_threshold": .05, "yaw_threshold": .05}
 
 
 def flat_phase_term():
@@ -41,8 +44,8 @@ def flat_phase_term():
 
 @configclass
 class ATDogDogW1FlatPolicyCfg(ObsGroup):
-    # 59 values: phase(2), angular velocity(3), gravity(3), commands(3),
-    # joint positions(16, wheel angles masked), joint velocities(16), actions(16).
+    # 地图任务保留旧版首项 phase，Flat 和 Wall 每帧只有 57 维。
+    # 轮角置零，保留全部关节速度和上一帧动作。
     phase = flat_phase_term()
     base_ang_vel = ObservationsCfg.PolicyCfg().base_ang_vel
     projected_gravity = ObservationsCfg.PolicyCfg().projected_gravity
@@ -56,8 +59,7 @@ class ATDogDogW1FlatPolicyCfg(ObsGroup):
 
 @configclass
 class ATDogDogW1FlatCriticCfg(ObsGroup):
-    # Same ordering as dog2: privileged velocity first, phase after actions.
-    # Retain ATDog's proprioceptive critic, now 62 values including phase.
+    # 本体 Critic 60 维，地图任务保留原来的相位位置。
     base_lin_vel = ObservationsCfg.CriticCfg().base_lin_vel
     base_ang_vel = ObservationsCfg.CriticCfg().base_ang_vel
     projected_gravity = ObservationsCfg.CriticCfg().projected_gravity
@@ -74,6 +76,8 @@ def flat_configure_observations(cfg):
     cfg.observations.policy = ATDogDogW1FlatPolicyCfg()
     cfg.observations.critic = ATDogDogW1FlatCriticCfg()
     for group in (cfg.observations.policy, cfg.observations.critic):
+        if not cfg.use_terrain_map:
+            group.phase = None
         group.base_ang_vel.scale = 0.25
         group.joint_pos.scale = 1.0
         group.joint_vel.scale = 0.05
@@ -135,8 +139,7 @@ def flat_configure_task_reward_values(cfg):
     rewards.wheel_vel_zero_cmd_l2.func = stationary_wheel_velocity
     rewards.wheel_vel_zero_cmd_l2.params = {
         "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.wheel_joint_names, preserve_order=True),
-        **{key: cfg.observations.policy.phase.params[key]
-           for key in ("command_name", "translation_threshold", "yaw_threshold")},
+        **COMMAND_PARAMS,
     }
     rewards.wheel_vel_variance.weight = -10.0  # 不强制四轮同速，转向需要差速
     rewards.wheel_vel_variance.params["asset_cfg"].joint_names = cfg.wheel_joint_names
@@ -167,11 +170,11 @@ def flat_configure_task_reward_values(cfg):
     rewards.track_lin_vel_xy_exp.weight = 70.0  # xy 线速度跟踪主奖励
     rewards.track_ang_vel_z_exp.weight = 60.0  # 保留转向跟踪，给横移更多训练权重
 
-    # --- 步态：旧的腾空/足高项关闭，统一由相位目标驱动 ---
+    # --- 步态：平地按轮端实际接触与净空评分 ---
     rewards.feet_air_time.weight = 0.0  # 平地关闭抬轮奖励：直行只靠轮子滚动，不再鼓励抬腿
     rewards.feet_air_time.params["threshold"] = 0.35
     rewards.feet_air_time.params["sensor_cfg"].body_names = [cfg.foot_link_name]
-    rewards.feet_contact.weight = 15.0  # 相位匹配的支撑/摆动奖励，权重大以稳定步态
+    rewards.feet_contact.weight = 15.0  # 根据指令奖励轮端支撑或迈步
     rewards.feet_contact.params["sensor_cfg"].body_names = [cfg.foot_link_name]
     rewards.feet_contact_without_cmd.weight = 10.0  # 零命令时鼓励四轮支撑
     rewards.feet_contact_without_cmd.params["sensor_cfg"].body_names = [cfg.foot_link_name]
@@ -222,8 +225,9 @@ def flat_configure_dog_w1_phase_swing_reward(cfg):
 
 
 def flat_configure_rewards(cfg):
-    """组装本任务奖励：相位目标 -> 权重 -> 接触/滑移，再追加任务专属项。"""
-    flat_configure_dog_w1_phase_swing_reward(cfg)
+    """平地使用实际接触状态，地图任务沿用原有相位奖励。"""
+    if cfg.use_terrain_map:
+        flat_configure_dog_w1_phase_swing_reward(cfg)
     flat_configure_task_reward_values(cfg)
 
     cfg.rewards.lateral_velocity_error = RewTerm(
@@ -239,16 +243,14 @@ def flat_configure_rewards(cfg):
         "sensor_cfg": SceneEntityCfg(
             "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
         ),
-        "wheel_radius": cfg.rewards.phase_swing_clearance.params["foot_radius"],
+        "wheel_radius": cfg.rewards.phase_swing_clearance.params["foot_radius"] if cfg.use_terrain_map else .0765,
     }
 
-    swing_params = cfg.rewards.phase_swing_clearance.params
-    phase_params = dict(cfg.observations.policy.phase.params)
     steady_leg_params = {
-        "command_name": phase_params["command_name"],
+        "command_name": COMMAND_PARAMS["command_name"],
         "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.leg_joint_names),
-        "lateral_gait_threshold": swing_params["lateral_gait_threshold"],
-        "yaw_threshold": phase_params["yaw_threshold"],
+        "lateral_gait_threshold": .05,
+        "yaw_threshold": COMMAND_PARAMS["yaw_threshold"],
     }
     # 停车和纯前后滚动时稳住腿，横移和转向时允许摆腿。
     cfg.rewards.standing_joint_motion = RewTerm(
@@ -262,10 +264,10 @@ def flat_configure_rewards(cfg):
     cfg.rewards.zero_cmd_standing_joint = RewTerm(
         func=zero_command_standing_joint, weight=-12.0,
         params={
-            "command_name": phase_params["command_name"],
+            "command_name": COMMAND_PARAMS["command_name"],
             "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.leg_joint_names),
-            "translation_threshold": phase_params["translation_threshold"],
-            "yaw_threshold": phase_params["yaw_threshold"],
+            "translation_threshold": COMMAND_PARAMS["translation_threshold"],
+            "yaw_threshold": COMMAND_PARAMS["yaw_threshold"],
         },
     )
     cfg.rewards.standing_base_velocity = RewTerm(
@@ -273,23 +275,32 @@ def flat_configure_rewards(cfg):
         params={"command_name": "base_velocity", "asset_cfg": SceneEntityCfg("robot")},
     )
 
-    cfg.rewards.feet_contact.func = PhaseContactReward
-    cfg.rewards.feet_contact.params = {
-        **phase_params,
-        "sensor_cfg": SceneEntityCfg(
-            "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
-        ),
-        "centered": True,  # 每个轮子 +1/-1，避免四轮着地只得半分
-        "phase_offset": swing_params["phase_offset"],
-        "lateral_gait_threshold": swing_params["lateral_gait_threshold"],
-        "stance_ratio": swing_params["stance_ratio"],
-        "contact_smoothing": swing_params["contact_smoothing"],
-    }
+    if cfg.use_terrain_map:
+        swing_params = cfg.rewards.phase_swing_clearance.params
+        cfg.rewards.feet_contact.func = PhaseContactReward
+        cfg.rewards.feet_contact.params = {
+            **cfg.observations.policy.phase.params,
+            "sensor_cfg": SceneEntityCfg(
+                "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
+            ),
+            "centered": True,  # 每个轮子 +1/-1，避免四轮着地只得半分
+            "phase_offset": swing_params["phase_offset"],
+            "lateral_gait_threshold": swing_params["lateral_gait_threshold"],
+            "stance_ratio": swing_params["stance_ratio"],
+            "contact_smoothing": swing_params["contact_smoothing"],
+        }
+    else:
+        cfg.rewards.feet_contact.func = wheel_step_contact
+        cfg.rewards.feet_contact.params = {
+            "command_name": "base_velocity",
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=["FR_foot", "FL_foot", "RR_foot", "RL_foot"], preserve_order=True),
+            "asset_cfg": SceneEntityCfg("robot", joint_names=cfg.wheel_joint_names,
+                                        body_names=["FR_foot", "FL_foot", "RR_foot", "RL_foot"], preserve_order=True),
+            "flat_steps": True,
+        }
     cfg.rewards.feet_contact_without_cmd.func = standing_contact
     cfg.rewards.feet_contact_without_cmd.params = {
-        "command_name": phase_params["command_name"],
-        "translation_threshold": phase_params["translation_threshold"],
-        "yaw_threshold": phase_params["yaw_threshold"],
+        **COMMAND_PARAMS,
         "sensor_cfg": SceneEntityCfg(
             "contact_forces", body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True,
         ),
@@ -328,6 +339,7 @@ class ATDogDogW1RewardsCfg(RewardsCfg):
 
 @configclass
 class ATDogDogW1FlatEnvCfg(LocomotionVelocityRoughEnvCfg):
+    use_terrain_map = False
     # HIM teacher uses clean privileged observations and metadata-derived slices.
     him_clean_critic = True
     actions: ATDogDogW1ActionsCfg = ATDogDogW1ActionsCfg()
@@ -371,8 +383,8 @@ class ATDogDogW1FlatEnvCfg(LocomotionVelocityRoughEnvCfg):
         # ------------------------------Observations------------------------------
         flat_configure_observations(self)
         self.commands.base_velocity.class_type = DogW1VelocityCommand
-        for key in ("command_name", "translation_threshold", "yaw_threshold"):
-            setattr(self.actions.joint_vel, key, self.observations.policy.phase.params[key])
+        for key, value in COMMAND_PARAMS.items():
+            setattr(self.actions.joint_vel, key, value)
 
         self.scene.terrain.terrain_type = "plane"
         self.scene.terrain.terrain_generator = None
@@ -435,8 +447,7 @@ class ATDogDogW1FlatEnvCfg(LocomotionVelocityRoughEnvCfg):
         }
         self.events.randomize_actuator_gains.params["stiffness_distribution_params"] = (0.9, 1.1)
         self.events.randomize_actuator_gains.params["damping_distribution_params"] = (0.9, 1.1)
-        # Inherit the common reset wrench: each force axis +/-10 N and
-        # torque axis +/-10 Nm, applied only to base (selected above).
+        # 继承通用重置扰动，各轴外力 ±5 N，力矩 ±5 N·m，仅作用于机身。
         # Mild recovery training, modeled on dog2 FlatDomainRand's push stage.
         self.events.randomize_push_robot = EventTerm(
             func=mdp.push_by_setting_velocity, mode="interval", interval_range_s=(15.0, 20.0),
@@ -451,9 +462,17 @@ class ATDogDogW1FlatEnvCfg(LocomotionVelocityRoughEnvCfg):
         # If the weight of rewards is 0, set rewards to None
         if self.__class__.__name__ == "ATDogDogW1FlatEnvCfg":
             self.commands.base_velocity.class_type = DogW1FlatVelocityCommand
-            self.phase_only_when_stepping = True
+            self.commands.base_velocity.sample_flat_axes = True
+            self.commands.base_velocity.resampling_time_range = (2.5, 5.)
+            self.rewards.feet_contact.weight = 32.
+            self.rewards.feet_slide.params["step_scale"] = 11.
+            self.rewards.wheel_vel_zero_cmd_l2.params["action_cost"] = .00625
+            self.rewards.feet_distance_y_exp.weight = 6.
+            self.rewards.action_rate_l2.weight = -.35
+            self.rewards.ang_vel_xy_l2.weight = -5.
+            self.rewards.lateral_velocity_error.weight = -100.
             # 停车只发零速度目标，不叠加任何上层保持力矩。
-            # 平地专属：直行冻结相位、纯轮滚，靠腿静止项压住抬腿倾向；
+            # 平地专属：直行纯轮滚，靠腿静止项压住抬腿倾向；
             # 停车时腿速/姿态/机身漂移都给更重的惩罚，避免轮子被拖动。
             self.rewards.standing_joint_motion.weight = -8.0
             self.rewards.standing_posture.weight = -40.0

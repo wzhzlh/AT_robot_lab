@@ -1,10 +1,11 @@
-"""图纸梅花桩的轮心参考轨迹。坐标原点为起点中心，四轮顺序 FL、FR、RL、RR。"""
+"""图纸梅花桩的轮心参考轨迹。坐标原点为 plum_piles，四轮顺序 FL、FR、RL、RR。"""
 
 import torch
 
-from .stones_layout import END_X, FLOOR_Z, HEIGHT, STONE_XY
+from .stones_layout import START_X, END_X, FLOOR_Z, HEIGHT, STONE_XY
 
-STOP_X = END_X - 0.05
+# 最后一次换步在 2.84 m 完成，随后制动，停车时前轮离台边至少 11 cm。
+STOP_X = END_X + .07
 WHEEL_Z = FLOOR_Z + HEIGHT + 0.0765
 CLEARANCE = 0.075
 SETTLE_S = 0.22
@@ -12,13 +13,13 @@ SETTLE_S = 0.22
 
 def braking_profile(reference):
     """后轮登台后匀减速，返回机身参考位置和速度倍率。"""
-    brake = (reference - (STOP_X - .18)).clamp(0., .36)
-    x = (reference.clamp_max(STOP_X + .18) - brake.square() / .72).clamp_max(STOP_X)
-    return x, 1 - brake / .36
+    brake = (reference - (STOP_X - .10)).clamp(0., .20)
+    x = (reference.clamp_max(STOP_X + .10) - brake.square() / .40).clamp_max(STOP_X)
+    return x, 1 - brake / .20
 
 
 class StonesPlanner:
-    """参考机身里程驱动摆动，承重期间沿桩面滚动。实际落脚由传感器另行确认。"""
+    """参考机身里程驱动摆动，承重期间沿桩面滚动。按固定等待帧换步。"""
 
     def __init__(self, device):
         # 每行依次为起摆、落地时的机身参考 x，以及起摆、落地轮心 x。
@@ -32,10 +33,10 @@ class StonesPlanner:
         ], device=device)
         self.rows = torch.arange(4, device=device)
         self.side = torch.tensor([1., -1., 1., -1.], device=device)
-        self.roll_start = .29
-        self.first = torch.tensor([.55, .55, .04, .04], device=device)
-        self.last = torch.tensor([3.26, 3.26, 2.79, 2.79], device=device)
-        self.curve = torch.tensor([.40, .20, .22, .0], device=device)
+        self.roll_start = START_X
+        self.first = START_X + torch.tensor([.257, .257, -.257, -.257], device=device)
+        self.last = torch.tensor([3.19, 3.19, 2.72, 2.72], device=device)
+        self.curve = torch.tensor([.40, .20, .16, .0], device=device)
         self.centers = torch.tensor(STONE_XY, device=device)
         self.targets = torch.stack((self.knots[..., 3], self.side[:, None].expand(-1, 4) * .20), -1)
 

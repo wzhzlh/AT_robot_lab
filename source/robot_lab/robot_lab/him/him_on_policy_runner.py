@@ -49,6 +49,10 @@ class HIMOnPolicyRunner:
             raise ValueError("HIM running observation normalization is unsupported; use fixed observation term scales.")
         self.policy_cfg.pop("estimator_target_term_names", None)
         terrain_scan_term_name = self.policy_cfg.pop("terrain_scan_term_name", None)
+        policy_terms = train_cfg.get("policy_terms")
+        if policy_terms and (tuple(policy_terms) != self.env.policy_term_names or terrain_scan_term_name is not None
+                             or self.policy_cfg.get("terrain_scan_slice") is not None):
+            raise ValueError(f"HIM 本体策略观测不匹配或启用了地形输入，实际观测为 {self.env.policy_term_names}")
         if terrain_scan_term_name is not None:
             scan_slice = self.env.critic_term_slices.get(terrain_scan_term_name)
             if scan_slice is None:
@@ -191,6 +195,7 @@ class HIMOnPolicyRunner:
         inference: bool = False,
         allow_observation_migration: bool = False,
         weights_only: bool = False,
+        refresh_elevation: bool = False,
     ):
         loaded_dict = torch.load(path, map_location=self.device)
         contract = loaded_dict.get("observation_contract")
@@ -256,7 +261,13 @@ class HIMOnPolicyRunner:
                 model_state[key] = current_state[key]
         for key in ("terrain_encoder.elevation", "terrain_encoder.centers"):
             if key in current_state and key in model_state and not torch.equal(current_state[key], model_state[key]):
-                raise ValueError(f"检查点的 {key} 与当前场地图纸不符")
+                # 续训仅允许替换同尺寸静态高程，桩心和沟沿的坐标仍必须完全一致。
+                if (refresh_elevation and not inference and key == "terrain_encoder.elevation"
+                        and current_state[key].shape == model_state[key].shape):
+                    print("[续训] 更新静态高程格数", int((current_state[key] != model_state[key]).sum()))
+                    model_state[key] = current_state[key]
+                else:
+                    raise ValueError(f"检查点的 {key} 与当前场地图纸不符")
         if critic_input_migrated:
             model = self.alg.actor_critic
             if weights_only and getattr(model, "terrain_encoder", None) is not None and "terrain_encoder.elevation" not in model_state:
@@ -280,6 +291,9 @@ class HIMOnPolicyRunner:
         if "optimizer_state_dict" in loaded_dict and not critic_input_migrated and not observation_migrated and not weights_only:
             try:
                 self.alg.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
+                # 自适应调度器第一次更新时沿用保存的学习率。
+                if self.cfg.get("resume_learning_rate", False):
+                    self.alg.learning_rate = self.alg.optimizer.param_groups[0]["lr"]
             except (RuntimeError, ValueError):
                 print("[WARN] HIM optimizer state is incompatible with the current model. Skipping optimizer load.")
         if "estimator_optimizer_state_dict" in loaded_dict and not observation_migrated and not weights_only:

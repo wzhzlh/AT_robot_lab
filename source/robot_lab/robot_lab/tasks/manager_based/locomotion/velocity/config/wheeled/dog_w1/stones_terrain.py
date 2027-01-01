@@ -1,4 +1,4 @@
-"""静态梅花桩场地，坐标相对出生点，以米为单位。"""
+"""静态梅花桩场地，坐标相对图纸原点，以米为单位。"""
 
 import numpy as np
 import trimesh
@@ -7,12 +7,12 @@ from isaaclab.utils import configclass
 
 
 from isaaclab.terrains.trimesh import mesh_terrains
-from .stones_layout import HEIGHT, LENGTH, PLATFORM_SIZE, SUPPORTS
+from .stones_layout import HEIGHT, START_X, END_X, SUPPORTS
 
 
 def stones_mesh(difficulty, cfg):
     meshes, center = mesh_terrains.flat_terrain(difficulty, cfg)
-    start_x = center[0] - (LENGTH - PLATFORM_SIZE) / 2
+    start_x = center[0] - (START_X + END_X) / 2
     for x, y, size in SUPPORTS:
         block = trimesh.creation.box((size, size, HEIGHT))
         block.apply_translation((start_x + x, center[1] + y, HEIGHT / 2))

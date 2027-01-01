@@ -10,6 +10,10 @@ from robot_lab.tasks.manager_based.locomotion.velocity.mdp.commands import Unifo
 
 class DogW1VelocityCommand(UniformThresholdVelocityCommand):
     def _update_command(self):
+        # 键盘回放时，策略、轮速动作和停车判断必须使用同一条指令。
+        if getattr(self, "keyboard", None) is not None:
+            self.vel_command_b[:] = torch.as_tensor(self.keyboard.advance(), device=self.device)
+            return
         # Preserve heading and pure-yaw commands. The upstream is_standing_env
         # mask, rather than translation magnitude, defines sampled full stops.
         UniformVelocityCommand._update_command(self)
@@ -20,10 +24,47 @@ class DogW1FlatVelocityCommand(DogW1VelocityCommand):
     """Include dedicated forward/backward samples in flat training."""
 
     def _resample_command(self, env_ids):
+        sample_axes = getattr(self.cfg, "sample_flat_axes", False)
+        if sample_axes:
+            previous = self.vel_command_b[env_ids].clone()
         super()._resample_command(env_ids)
         env_ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
-        straight = torch.rand(len(env_ids), device=self.device) < 0.25
-        straight_ids = env_ids[straight & ~self.is_standing_env[env_ids]]
+        draw = torch.rand(len(env_ids), device=self.device)
+        active = ~self.is_standing_env[env_ids]
+        if sample_axes:
+            # 仅供平地奖励估计持续漂移，每次换指令都清除上段的速度偏差。
+            if not hasattr(self, "filtered_error"):
+                self.filtered_error = torch.zeros_like(self.vel_command_b)
+            self.filtered_error[env_ids] = 0.
+            # 练习停车后慢速起步，尤其是容易误触发迈步的低速倒车。
+            continuing = self._env.episode_length_buf[env_ids] > 0
+            restart = continuing & ~moving_command(previous, .05, .05)
+            # 非停车指令中直行 25%、横移 32%、转向 32%、混合运动 11%。
+            ranges = self.cfg.ranges
+            for axis, lower, upper, low_ratio, bounds in (
+                (0, 0., .25, .45, ranges.lin_vel_x),
+                (1, .25, .57, .30, ranges.lin_vel_y),
+                (2, .57, .89, .40, ranges.ang_vel_z),
+            ):
+                group = active & (draw >= lower) & (draw < upper)
+                ids = env_ids[group]
+                self.is_heading_env[ids] = False
+                self.vel_command_b[ids] = 0.
+                # 低速直行也要练习四轮滚动，避免低速转向的迈步泛化到前后运动。
+                unit = torch.rand(len(ids), device=self.device)
+                unit = torch.where(restart[group], unit * low_ratio, unit)
+                direction = torch.randint(0, 2, (len(ids),), device=self.device) * 2 - 1
+                limit = torch.where(direction > 0, bounds[1], -bounds[0])
+                speed = torch.where(unit < low_ratio, .07 + .13 * unit / low_ratio,
+                                    .2 + (unit - low_ratio) * (limit - .2) / (1. - low_ratio))
+                self.vel_command_b[ids, axis] = (speed * direction).clamp(*bounds)
+                if axis < 2:
+                    # 在原分组内练习高速反向，不把上回合的末指令带入重置。
+                    reverse = group & (draw < lower + .15) & (previous[:, axis].abs() >= .65)
+                    reverse &= continuing
+                    self.vel_command_b[env_ids[reverse], axis] = (-previous[reverse, axis]).clamp(*bounds)
+            return
+        straight_ids = env_ids[(draw < .25) & active]
         self.is_heading_env[straight_ids] = False
         self.vel_command_b[straight_ids, 0] = torch.empty(len(straight_ids), device=self.device).uniform_(
             *self.cfg.ranges.lin_vel_x,
@@ -120,38 +161,33 @@ class DogW1TiresVelocityCommand(DogW1VelocityCommand):
 
 
 class DogW1WallVelocityCommand(DogW1VelocityCommand):
-    """Blend per-episode approach and traversal samples using wheel-to-wall distances."""
+    """越墙和平地共用前进指令分布，墙距仅用于奖励。"""
 
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
         self.feet, _ = self.robot.find_bodies(["FL_foot", "FR_foot", "RL_foot", "RR_foot"], preserve_order=True)
-        self.approach_speed = torch.zeros_like(self.vel_command_b[:, 0])
-        self.climb_speed = torch.zeros_like(self.approach_speed)
-        self.climb_fraction = torch.zeros_like(self.approach_speed)
-        self.wall_episode = torch.zeros_like(self.approach_speed, dtype=torch.bool)
+        self.climb_fraction = torch.zeros_like(self.vel_command_b[:, 0])
+        # 固定分组，避免越墙和平地回合长度不同导致并行环境比例漂移。
+        self.wall_episode = torch.arange(env.num_envs, device=env.device) < round(env.num_envs * env.cfg.wall_episode_fraction)
+        self.pending_wall_pose = None
         self.wall_offset = torch.zeros(env.num_envs, 2, device=env.device)
 
     def _resample_command(self, env_ids):
         super()._resample_command(env_ids)
-        self.approach_speed[env_ids] = self.vel_command_b[env_ids, 0]
-        self.climb_speed[env_ids] = torch.empty_like(self.approach_speed[env_ids]).uniform_(
-            *self._env.cfg.wall_climb_speed_range
-        )
         self.climb_fraction[env_ids] = 0.
         cfg = self._env.cfg
-        sample = torch.rand_like(self.climb_speed[env_ids])
-        wall = sample < cfg.wall_episode_fraction
-        lateral_end = cfg.wall_episode_fraction + cfg.flat_lateral_fraction
+        wall = self.wall_episode[env_ids]
+        sample = torch.rand_like(self.climb_fraction[env_ids])
+        lateral_end = cfg.flat_lateral_fraction
         turn_end = lateral_end + cfg.flat_turn_fraction
         roll_end = turn_end + cfg.flat_roll_fraction
-        lateral = (~wall) & (sample < lateral_end)
-        turn = (sample >= lateral_end) & (sample < turn_end)
-        roll = (sample >= turn_end) & (sample < roll_end)
-        self.is_standing_env[env_ids] = sample >= roll_end
-        self.wall_episode[env_ids] = wall
-        self.is_heading_env[env_ids] = wall
+        lateral = ~wall & (sample < lateral_end)
+        turn = ~wall & (sample >= lateral_end) & (sample < turn_end)
+        roll = ~wall & (sample >= turn_end) & (sample < roll_end)
+        self.is_standing_env[env_ids] = ~wall & (sample >= roll_end)
+        self.is_heading_env[env_ids] = wall | roll
         sign = torch.where(torch.rand_like(sample) < .5, -1., 1.)
-        self.vel_command_b[env_ids, 0] *= wall | roll
+        self.vel_command_b[env_ids, 0] = (wall | roll) * torch.empty_like(sample).uniform_(*cfg.wall_climb_speed_range)
         self.vel_command_b[env_ids, 1] = lateral * sign * torch.empty_like(sample).uniform_(*cfg.flat_lateral_speed_range)
         self.vel_command_b[env_ids, 2] = turn * sign * torch.empty_like(sample).uniform_(*cfg.flat_turn_speed_range)
 
@@ -159,7 +195,7 @@ class DogW1WallVelocityCommand(DogW1VelocityCommand):
         obstacle = self._env.scene["WallFront"]
         dx_jitter = getattr(cfg, "wall_x_jitter", 0.)
         dz_jitter = getattr(cfg, "wall_height_jitter", 0.)
-        dx = torch.empty_like(self.approach_speed[env_ids]).uniform_(-dx_jitter, dx_jitter)
+        dx = torch.empty_like(sample).uniform_(-dx_jitter, dx_jitter)
         dz = torch.empty_like(dx).uniform_(-dz_jitter, dz_jitter)
         self.wall_offset[env_ids, 0] = dx
         self.wall_offset[env_ids, 1] = dz
@@ -168,20 +204,21 @@ class DogW1WallVelocityCommand(DogW1VelocityCommand):
         pose[:, 0] += dx
         pose[:, 2] += dz - (~wall) * (cfg.wall_height + .2)
         obstacle.write_root_pose_to_sim(pose, env_ids=env_ids)
+        # 全量 reset 后 sim.forward 会覆盖运动学墙的位置，首个控制步重新同步。
+        if len(env_ids) == self.num_envs:
+            self.pending_wall_pose = (pose, env_ids)
 
     def _update_command(self):
         super()._update_command()
         cfg = self._env.cfg
+        if self.pending_wall_pose is not None:
+            pose, ids = self.pending_wall_pose
+            self._env.scene["WallFront"].write_root_pose_to_sim(pose, env_ids=ids)
+            self.pending_wall_pose = None
         x = self.robot.data.body_pos_w[:, self.feet, 0] - self._env.scene.env_origins[:, None, 0]
         wall_offset = getattr(self, "wall_offset", None)
         wall_x = cfg.wall_x + (wall_offset[:, 0] if wall_offset is not None else 0.)
         near_face = wall_x - cfg.wall_thickness / 2
-        far_face = wall_x + cfg.wall_thickness / 2
-        # 前轮靠墙时减速；最后一轮清墙后继续减速，给稳定落地留出距离。
-        # 平方 ramp：减速在更远处就开始，避免直到贴墙才把目标速度降下来。
+        # 只给速度跟踪奖励降权，不向策略指令写入墙距或越墙阶段。
         approach = ((near_face - cfg.wall_wheel_radius - x.amax(dim=1)) / cfg.wall_braking_distance).clamp(0., 1.).square()
-        recovery = ((x.amin(dim=1) - far_face - cfg.wall_wheel_radius) / cfg.wall_recovery_distance).clamp(0., 1.)
         self.climb_fraction = (1. - approach) * self.wall_episode
-        speed = (self.climb_speed + (self.approach_speed - self.climb_speed) * approach
-                                    + (cfg.wall_landing_speed - self.climb_speed) * recovery)
-        self.vel_command_b[:, 0] = torch.where(self.wall_episode, speed, self.vel_command_b[:, 0])

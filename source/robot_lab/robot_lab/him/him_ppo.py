@@ -36,10 +36,12 @@ class HIMPPO:
         desired_kl: float = 0.01,
         device: str = "cpu",
         update_value_stats: bool = True,
+        joint_grad_clip: bool = False,
         **_: object,
     ):
         self.device = device
         self.update_value_stats = update_value_stats
+        self.joint_grad_clip = joint_grad_clip
         self.desired_kl = desired_kl
         self.schedule = schedule
         self.learning_rate = learning_rate
@@ -100,21 +102,41 @@ class HIMPPO:
         self.transition.rewards = rewards.clone()
         self.transition.dones = dones
         if isinstance(infos, dict) and "time_outs" in infos:
-            time_outs = infos["time_outs"].unsqueeze(1).to(self.device)
-            self.transition.rewards += self.gamma * torch.squeeze(self.transition.values * time_outs, 1)
+            time_outs = infos["time_outs"].reshape(-1).to(device=self.device, dtype=torch.bool)
+            self.transition.rewards += self.gamma * self.transition.values.squeeze(1).masked_fill(~time_outs, 0.0)
         self.storage.add_transitions(self.transition)
         self.transition.clear()
         self.actor_critic.reset(dones)
 
     def compute_returns(self, last_critic_obs: torch.Tensor):
         last_values = self.actor_critic.evaluate(last_critic_obs).detach()
+        self.last_values = last_values
         self.storage.compute_returns(last_values, self.gamma, self.lam)
 
     def update(self) -> tuple[float, float, float, float, float]:
         loss_totals = torch.zeros(5, device=self.device, dtype=torch.float64)
         # 在任何参数更新前拦截非有限的 GAE，避免污染策略和优化器状态。
         if not (torch.isfinite(self.storage.returns).all() & torch.isfinite(self.storage.advantages).all()):
-            raise FloatingPointError("HIM 回报或优势非有限，请检查 Critic 数值尺度及奖励")
+            storage = self.storage
+            details = []
+            for name, data in (
+                ("奖励（含超时补偿）", storage.rewards),
+                ("Critic 观测", storage.privileged_observations),
+                ("Critic 估值", storage.values),
+                ("末步引导值", self.last_values.masked_fill(storage.dones[-1].bool(), 0.0).unsqueeze(0)),
+                ("回报", storage.returns),
+                ("归一化前优势", storage.returns - storage.values),
+            ):
+                invalid = (~torch.isfinite(data)).nonzero()
+                if invalid.numel():
+                    step, env, dim = invalid[0].tolist()
+                    if name == "末步引导值":
+                        step = storage.num_transitions_per_env
+                    details.append(f"{name} step={step} env={env} dim={dim} count={len(invalid)}")
+            reason = "，".join(details) or "优势归一化溢出，原始优势绝对值最大为 " + str(
+                (storage.returns - storage.values).abs().max().item()
+            )
+            raise FloatingPointError(f"HIM 回报或优势非有限，{reason}")
         if self.update_value_stats:
             self.actor_critic.update_value_normalizer(self.storage.returns)
 
@@ -189,8 +211,11 @@ class HIMPPO:
             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_loss
             self.optimizer.zero_grad()
             loss.backward()
-            nn.utils.clip_grad_norm_(self.actor_critic.actor_parameters(), self.max_grad_norm)
-            nn.utils.clip_grad_norm_(self.actor_critic.critic_parameters(), self.max_grad_norm)
+            if self.joint_grad_clip:
+                nn.utils.clip_grad_norm_(self.actor_critic.policy_parameters(), self.max_grad_norm)
+            else:
+                nn.utils.clip_grad_norm_(self.actor_critic.actor_parameters(), self.max_grad_norm)
+                nn.utils.clip_grad_norm_(self.actor_critic.critic_parameters(), self.max_grad_norm)
             self.optimizer.step()
 
             loss_totals += torch.stack((

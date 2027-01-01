@@ -120,6 +120,10 @@ def _build_him_deployment_metadata(actor_critic, env) -> dict[str, object]:
     metadata.update(env_metadata)
     if "terrain_scan" in metadata:
         metadata["elevation_contract"] = env.unwrapped.cfg.stones_elevation_contract
+        if "gap_edges_m" in metadata["elevation_contract"]:
+            scan = metadata["terrain_scan"]
+            scan["gap_edges_shape"] = scan.pop("stone_centers_shape")
+            scan["embedded_constants"] = ["full_elevation", "gap_edges"]
 
     expected_actor_obs_dim = int(actor_critic.num_one_step_obs) * int(actor_critic.history_size)
     if int(actor_critic.num_actor_obs) != expected_actor_obs_dim:

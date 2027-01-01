@@ -1,4 +1,4 @@
-"""dog_w1 contact and clearance targets driven by the observation phase."""
+"""DogW1 轮端支撑、迈步与地形净空奖励。"""
 
 import math
 
@@ -55,6 +55,75 @@ def standing_contact(env, command_name, sensor_cfg, translation_threshold=0.05, 
     return contacts.float().sum(dim=1) * stationary * upright
 
 
+def wheel_step_contact(env, command_name, sensor_cfg, asset_cfg, wall_contact_gait=False, flat_steps=False):
+    """直行保持支撑，横移和转向鼓励短暂离地后落轮，不指定腿序。"""
+    command = env.command_manager.get_command(command_name)
+    stepping = stepping_command(command, .05, .05)
+    contact = wheel_support(env, sensor_cfg)
+    support = contact.float()
+    if wall_contact_gait:
+        state = env.reward_manager.get_term_cfg("wall_response_hip").func
+        state.evaluate(env)
+        stepping = stepping & ~env.command_manager.get_term(command_name).wall_episode
+        # 被墙阻挡的轮子可离地或贴墙滚动，其余轮子继续支撑。
+        support = torch.where(state.values["swing_eligible"], 1., support)
+    data = env.scene.sensors[sensor_cfg.name].data
+    air = data.current_air_time[:, sensor_cfg.body_ids]
+    # 允许一至两轮同时迈步，长时间悬空不给分。
+    swing = (air / .08).clamp(0., 1.) * ((.32 - air) / .12).clamp(0., 1.)
+    step = swing.sum(dim=1) * .5 * (contact.sum(dim=1) >= 2)
+    wheels = env.scene[asset_cfg.name].data.joint_vel[:, asset_cfg.joint_ids]
+    if flat_steps:
+        # 只有轮底实际离地且还有支撑才给摆腿分，落地再奖励，长时间悬空扣分。
+        robot = env.scene[asset_cfg.name].data
+        clearance = robot.body_pos_w[:, asset_cfg.body_ids, 2] - env.scene.env_origins[:, 2:3] - .0765
+        lift = (clearance / .035).clamp(0., 1.) * (~contact)
+        landed = data.last_air_time[:, sensor_cfg.body_ids]
+        touchdown = contact & (data.current_contact_time[:, sensor_cfg.body_ids] <= env.step_dt)
+        stride = touchdown * ((landed - .045) / .08).clamp(0., 1.) * (landed < .32)
+        supported = contact.sum(dim=1) >= 2
+        # 迈步时跟踪完整平面指令，不能靠前后窜动或转弯时的平移换取抬腿分。
+        xy_error = robot.root_lin_vel_b[:, :2] - command[:, :2]
+        error = xy_error.square().sum(1) / .09
+        error += (robot.root_ang_vel_b[:, 2] - command[:, 2]).square() / .36
+        score = (.3 + .7 * torch.exp(-error)) * supported
+        step = ((lift * swing).sum(1) + 2. * stride.sum(1)) * score
+        # 低速下四轮不动也能获得较高速度分，因此额外要求产生有效迈步。
+        slow = command.abs().amax(1) < .2
+        step += slow * (.5 * step - .4 * contact.all(1))
+        step -= (air > .32).float().sum(1) + (~supported).float()
+        # 纯横移和原地转向抑制轮驱，混合指令保留同向滚动。
+        rolling = wheels * wheels.new_tensor([-1., 1., -1., 1.])
+        spread = (rolling - rolling.mean(1, keepdim=True)).square().mean(1)
+        pure = command[:, 0].abs() < .05
+        cost = torch.where(pure, wheels.square().mean(1), spread)
+        step -= .025 * cost.clamp(max=50.)
+        # FR、FL、RR、RL 已换算为同一前进方向。约束实际左右差速和主动轮驱，
+        # 不锁轮，保留落地缓冲。原地转向另约束机身水平速度。
+        differential = (rolling[:, ::2] - rolling[:, 1::2]).mean(1)
+        drive = env.action_manager.action[:, -4:].square().mean(1)
+        step -= pure * (.045 * differential.square() + .6 * drive).clamp(max=1.5)
+        turn = pure & (command[:, 1].abs() < .05)
+        # 过滤单步内的重心摆动。横移只约束持续前后窜动，转向约束两个方向的漂移。
+        mean_error = env.command_manager.get_term(command_name).filtered_error
+        mean_error[:, :2].lerp_(xy_error, env.step_dt / .35)
+        mean_error[:, 2].lerp_(robot.root_ang_vel_b[:, 2] - command[:, 2], env.step_dt / .35)
+        drift = pure * mean_error[:, 0].square() + turn * mean_error[:, 1].square()
+        step -= (.65 + .55 * turn) * (1. - torch.exp(-drift / .0025))
+        step -= (pure & ~turn) * .35 * (1. - torch.exp(-mean_error[:, 1].square() / .0144))
+        step -= pure * .35 * (1. - torch.exp(-mean_error[:, 2].square() / .01))
+        step -= turn * (5. * robot.root_lin_vel_b[:, :2].square().sum(1)).clamp(max=1.)
+        # 直行时兼顾轮地支撑和目标前进速度，避免为了少滑动而系统性减速。
+        lifted = ((clearance > .015) & ~contact).float().sum(1)
+        support = support - .6 * (slow * lifted)[:, None]
+        width = torch.where(slow, .0064, .0225)
+        support -= .5 * (1. - torch.exp(-xy_error[:, :1].square() / width[:, None]))
+    else:
+        step -= .015 * wheels.square().mean(dim=1).clamp(max=50.)
+    upright = (-env.scene["robot"].data.projected_gravity_b[:, 2]).clamp(0., .7) / .7
+    return torch.where(stepping, step, support.mean(dim=1)) * moving_command(command, .05, .05) * upright
+
+
 class PhaseContactReward(ManagerTermBase):
     """Reward each wheel matching its phase-dependent stance/swing state."""
 
@@ -70,7 +139,7 @@ class PhaseContactReward(ManagerTermBase):
 
     def __call__(self, env, sensor_cfg, command_name, cycle_time, stop_cycle_time, stop_duration,
                  translation_threshold, yaw_threshold, stance_ratio, phase_offset=0.5, contact_smoothing=0.07, centered=False,
-                 lateral_gait_threshold=None, reward_rolling_support=True, flat_roll=None, wall_contact_gait=False):
+                 lateral_gait_threshold=None, reward_rolling_support=True, flat_roll=None):
         phase_features = self.clock(env, command_name, cycle_time, stop_cycle_time, stop_duration,
                                     translation_threshold, yaw_threshold)
         phase = self.clock.phase
@@ -80,14 +149,6 @@ class PhaseContactReward(ManagerTermBase):
             stepping = stepping_command(command, lateral_gait_threshold, yaw_threshold)
             stance = torch.where(stepping[:, None], stance, torch.ones_like(stance))
         contact = wheel_support(env, sensor_cfg)
-        if wall_contact_gait:
-            state = env.reward_manager.get_term_cfg("wall_response_hip").func
-            state.evaluate(env)
-            wall = env.command_manager.get_term(command_name).wall_episode
-            step_on_flat = ~wall & stepping_command(command, translation_threshold, yaw_threshold)
-            stance = torch.where(step_on_flat[:, None], stance, torch.ones_like(stance))
-            # 优先腿允许离地，也允许贴墙滚动，两种接触状态都由抬升和推进项引导。
-            stance = torch.where(state.values["swing_eligible"], torch.full_like(stance.float(), 0.5), stance)
         match = 1.0 - (contact.float() - stance.float()).square().mean(dim=1)
         if centered:
             # Per wheel: +1 for correct support/swing, -1 for wrong state.
@@ -184,7 +245,7 @@ def wheel_contact_velocity(link_position, com_position, com_velocity, angular_ve
     return com_velocity + torch.cross(angular_velocity, offset, dim=-1)
 
 
-def wheel_ground_slip(env, sensor_cfg, asset_cfg, wheel_radius):
+def wheel_ground_slip(env, sensor_cfg, asset_cfg, wheel_radius, step_scale=1.):
     """Flat-ground tangential tread slip, gated by ongoing wheel contact."""
     data = env.scene[asset_cfg.name].data
     ids = asset_cfg.body_ids
@@ -193,13 +254,22 @@ def wheel_ground_slip(env, sensor_cfg, asset_cfg, wheel_radius):
         data.body_lin_vel_w[:, ids], data.body_ang_vel_w[:, ids], wheel_radius,
     )
     contact = wheel_support(env, sensor_cfg)
-    return (torch.linalg.vector_norm(velocity[..., :2], dim=-1) * contact).sum(dim=1)
+    slip = (torch.linalg.vector_norm(velocity[..., :2], dim=-1) * contact).sum(dim=1)
+    if step_scale != 1.:
+        stepping = stepping_command(env.command_manager.get_command("base_velocity"), .05, .05)
+        slip *= torch.where(stepping, step_scale, 1.)
+    return slip
 
 
-def stationary_wheel_velocity(env, asset_cfg, command_name, translation_threshold=0.05, yaw_threshold=0.05):
+def stationary_wheel_velocity(env, asset_cfg, command_name, translation_threshold=0.05, yaw_threshold=0.05,
+                              action_cost=0.):
     command = env.command_manager.get_command(command_name)
     stationary = ~moving_command(command, translation_threshold, yaw_threshold)
-    return env.scene[asset_cfg.name].data.joint_vel[:, asset_cfg.joint_ids].square().mean(dim=1) * stationary
+    cost = env.scene[asset_cfg.name].data.joint_vel[:, asset_cfg.joint_ids].square().mean(dim=1)
+    if action_cost:
+        # 停车时执行器已置零，但上一帧的原始轮速动作仍会反馈给 HIM。
+        cost += action_cost * env.action_manager.action[:, -4:].square().mean(1)
+    return cost * stationary
 
 
 def base_height_above_support_l2(

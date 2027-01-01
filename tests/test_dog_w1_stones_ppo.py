@@ -107,9 +107,8 @@ class SingleStepTests(unittest.TestCase):
     def test_center_start_and_braking(self):
         from stones_test.stones_planner import braking_profile, STOP_X
         plan = FixedTarget(3, "cpu")
-        plan.course.roll_start = 0.
-        plan.course.first = torch.tensor([.257, .257, -.257, -.257])
-        x, v = braking_profile(torch.tensor([0., STOP_X, STOP_X+.50]))
+        torch.testing.assert_close(plan.course.first, torch.tensor([.457, .457, -.057, -.057]))
+        x, v = braking_profile(torch.tensor([.2, STOP_X, STOP_X+.50]))
         px, lift, _ = plan.course.path(x)
         torch.testing.assert_close(px[0], plan.course.first)
         torch.testing.assert_close(px[-1], plan.course.last)

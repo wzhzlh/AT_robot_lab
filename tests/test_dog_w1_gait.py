@@ -267,6 +267,91 @@ class DogW1GaitTest(unittest.TestCase):
         data.root_lin_vel_b[:, 1] = self.env.command[:, 1]
         self.assertClose(error(self.env, "base_velocity", self.asset), [0., 0.])
 
+    def test_wheel_step_contact_without_clock(self):
+        self.asset.joint_ids = [0, 1, 2, 3]
+        self.env.scene["robot"].data.joint_vel = torch.zeros(2, 4)
+        data = self.env.scene.sensors["contact_forces"].data
+        data.current_air_time = torch.zeros(2, 4)
+        data.current_contact_time[:] = .2
+        reward = self.ns["wheel_step_contact"]
+        self.assertClose(reward(self.env, "base_velocity", self.sensor, self.asset), [1., 0.])
+        for pair in ([0, 1], [0, 3], [1, 2]):
+            data.current_air_time[:] = 0.
+            data.current_contact_time[:] = .2
+            data.current_air_time[:, pair] = .1
+            data.current_contact_time[:, pair] = 0.
+            self.assertClose(reward(self.env, "base_velocity", self.sensor, self.asset), [.5, 1.])
+        data.current_air_time[:, pair] = .5
+        self.assertClose(reward(self.env, "base_velocity", self.sensor, self.asset), [.5, 0.])
+
+    @unittest.skipUnless(hasattr(torch, "exp"), "需要 PyTorch")
+    def test_flat_step_rewards_clearance_landing_and_tracking(self):
+        self.asset.joint_ids = [0, 1, 2, 3]
+        self.env.action_manager = SimpleNamespace(action=torch.zeros(2, 16))
+        command_state = SimpleNamespace(filtered_error=torch.zeros(2, 3))
+        self.env.command_manager.get_term = lambda _: command_state
+        robot = self.env.scene["robot"].data
+        robot.joint_vel = torch.zeros(2, 4)
+        robot.root_lin_vel_b = torch.zeros(2, 3)
+        robot.root_ang_vel_b = torch.zeros(2, 3)
+        robot.body_pos_w[:, :, 2] = .0765
+        sensor = self.env.scene.sensors["contact_forces"].data
+        sensor.current_air_time = torch.zeros(2, 4)
+        sensor.last_air_time = torch.zeros(2, 4)
+        sensor.current_contact_time[:] = .2
+        reward = self.ns["wheel_step_contact"]
+        args = self.env, "base_velocity", self.sensor, self.asset
+        # 低速静止不迈步要扣分，低速直行仍应保持四轮着地。
+        self.env.command = torch.tensor([[0., .1, 0.], [.1, 0., 0.]])
+        robot.root_lin_vel_b[1, 0] = .1
+        slow_cost = .35 * (1. - math.exp(-(.1 * self.env.step_dt / .35)**2 / .0144))
+        self.assertClose(reward(*args, flat_steps=True), [-.4 - slow_cost, 1.])
+        self.env.command[1, 0] = robot.root_lin_vel_b[1, 0] = -.15
+        sensor.current_contact_time[1, 0] = 0.
+        robot.body_pos_w[1, 0, 2] += .04
+        self.assertAlmostEqual(float(reward(*args, flat_steps=True)[1]), .15, places=5)
+        sensor.current_contact_time[1, 0] = .2
+        robot.body_pos_w[1, 0, 2] = .0765
+        robot.root_lin_vel_b[:] = 0.
+        self.env.command = torch.tensor([[0., .4, 0.], [0., 0., -.8]])
+        command_state.filtered_error.zero_()
+        yaw_cost = .35 * (1. - math.exp(-(.8 * self.env.step_dt / .35)**2 / .01))
+        side_cost = .35 * (1. - math.exp(-(.4 * self.env.step_dt / .35)**2 / .0144))
+        self.assertClose(reward(*args, flat_steps=True), [-side_cost, -yaw_cost])
+        sensor.current_air_time[:, 0] = .12
+        sensor.current_contact_time[:, 0] = 0.
+        robot.body_pos_w[:, 0, 2] += .04
+        still = reward(*args, flat_steps=True)
+        robot.root_lin_vel_b[0, 1] = .4
+        robot.root_ang_vel_b[1, 2] = -.8
+        command_state.filtered_error.zero_()
+        self.assertTrue((reward(*args, flat_steps=True) > still).all())
+        robot.joint_vel[:] = torch.tensor([-5., 5., -5., 5.])
+        self.assertClose(reward(*args, flat_steps=True), [.375, .375])
+        robot.joint_vel[:] = 5.
+        self.assertTrue((reward(*args, flat_steps=True) < .375).all())
+        robot.joint_vel[:] = 0.
+        self.env.action_manager.action[:, -4:] = .5
+        self.assertClose(reward(*args, flat_steps=True), [.85, .85])
+        self.env.action_manager.action[:] = 0.
+        robot.root_lin_vel_b[:, 0] = .1
+        drift = reward(*args, flat_steps=True)
+        self.assertLess(float(drift[1]), float(drift[0]))
+        self.assertTrue((reward(*args, flat_steps=True) < drift).all())
+        robot.root_lin_vel_b[:, 0] = 0.
+        command_state.filtered_error.zero_()
+        sensor.current_air_time[:, 0] = .4
+        self.assertClose(reward(*args, flat_steps=True), [-1., -1.])
+        sensor.current_air_time[:, 0] = 0.
+        sensor.last_air_time[:, 0] = .15
+        sensor.current_contact_time[:, 0] = .01
+        robot.body_pos_w[:, 0, 2] = .0765
+        self.assertClose(reward(*args, flat_steps=True), [2., 2.])
+        sensor.current_contact_time[:] = 0.
+        sensor.current_air_time[:] = .12
+        robot.body_pos_w[:, :, 2] += .04
+        self.assertClose(reward(*args, flat_steps=True), [-1., -1.])
+
     def test_standing_contact_counts_continuous_support_and_turning_is_moving(self):
         contact = self.env.scene.sensors["contact_forces"].data.current_contact_time
         contact[:] = .1
@@ -403,7 +488,8 @@ class DogW1GaitTest(unittest.TestCase):
                 foot_link_name=".*_foot", base_link_name="base",
                 observations=SimpleNamespace(policy=SimpleNamespace(phase=SimpleNamespace(params=PARAMS))),
             )
-            ns = {**self.ns, "RewTerm": SimpleNamespace, "SceneEntityCfg": lambda name, **kw: SimpleNamespace(name=name, **kw)}
+            cfg.use_terrain_map = True
+            ns = {**self.ns, "COMMAND_PARAMS": {k: PARAMS[k] for k in ("command_name", "translation_threshold", "yaw_threshold")}, "RewTerm": SimpleNamespace, "SceneEntityCfg": lambda name, **kw: SimpleNamespace(name=name, **kw)}
             exec(compile(ast.Module(body=functions, type_ignores=[]), str(TASK / f"{terrain}_env_cfg.py"), "exec"), ns)
             ns[f"{terrain}_configure_rewards"](cfg)
             self.assertIs(rewards.feet_contact.func, self.ns["PhaseContactReward"])

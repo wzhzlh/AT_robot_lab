@@ -74,14 +74,14 @@ class WallTest(unittest.TestCase):
         self.assertFalse(bool(self.reward.success[0]))
         self.assertTrue(bool(self.reward.success[1]))
 
-    def test_single_landing_spike_decays_but_large_rotation_resets(self):
+    def test_stability_timer_requires_continuous_landing(self):
         for _ in range(6):
             self.env.common_step_counter += 1
             self.reward.evaluate(self.env)
-        self.data.root_ang_vel_b[:, 0] = torch.tensor([.7, 1.4])
+        self.data.root_ang_vel_b[:, 0] = torch.tensor([.59, .61])
         self.env.common_step_counter += 1
         self.reward.evaluate(self.env)
-        np.testing.assert_allclose(np.asarray(self.reward.stable_time), [.08, 0.], atol=1e-6)
+        np.testing.assert_allclose(np.asarray(self.reward.stable_time), [.14, 0.], atol=1e-6)
         self.assertFalse(bool(self.reward.landed.any()))
 
     def test_landing_and_departure_high_water_marks(self):
@@ -150,23 +150,24 @@ class WallTest(unittest.TestCase):
                               wall_speed_soft_margin=.10, wall_speed_failure_margin=.35,
                               wall_x=1., wall_height=.3, wall_thickness=.08, wall_length=1.8, wall_base_margin=.3, wall_wheel_radius=.0865,
                               observations=SimpleNamespace(policy=SimpleNamespace(phase=SimpleNamespace(params=PARAMS))))
-        ns = {**load_namespace(), **self.ns, **response_namespace(), "RewTerm": SimpleNamespace,
+        ns = {**load_namespace(), "COMMAND_PARAMS": {k: PARAMS[k] for k in ("command_name", "translation_threshold", "yaw_threshold")}, **self.ns, **response_namespace(), "RewTerm": SimpleNamespace,
               "SceneEntityCfg": lambda name, **kw: SimpleNamespace(name=name, **kw)}
         exec(compile(ast.Module(body=functions, type_ignores=[]), "wall_env_cfg.py", "exec"), ns)
         ns["wall_configure_rewards"](cfg)
         self.assertLess(rewards.base_height_l2.weight, 0.)
         self.assertTrue(rewards.feet_contact.params["wall_contact_gait"])
         self.assertEqual(rewards.feet_slide.weight, 0.)
-        self.assertEqual(rewards.phase_swing_clearance.weight, 0.)
-        self.assertEqual(rewards.track_lin_vel_xy_exp.weight, 50.)
-        self.assertEqual(rewards.wall_stop_after_clear.weight, 4.)
+        self.assertIs(rewards.feet_contact.func, ns["wheel_step_contact"])
+        self.assertNotIn("phase_offset", rewards.feet_contact.params)
+        self.assertEqual(rewards.track_lin_vel_xy_exp.weight, 35.)
+        self.assertEqual(rewards.wall_stop_after_clear.weight, 5.)
         self.assertEqual(rewards.wall_departure_progress.weight, 6.)
         self.assertEqual(rewards.feet_contact.weight, 3.)
         lift_terms = [term for term in vars(rewards).values() if getattr(term, "params", {}).get("component") == "lift_progress"]
         self.assertEqual(len(lift_terms), 1)
         self.assertGreater(rewards.wall_response_clear.weight, lift_terms[0].weight)
         self.assertEqual(rewards.wall_task.params["success_bonus"], 20.)
-        self.assertEqual(rewards.wall_task.params["stable_duration"], .2)
+        self.assertEqual(rewards.wall_task.params["stable_duration"], .13)
         # All computation signatures must accept exactly the locally configured parameters.
         for name in ("wall_task", "wall_foot_clearance", "wall_base_clearance"):
             import inspect
@@ -177,7 +178,7 @@ class WallTest(unittest.TestCase):
         self.assertNotIn("flat_configure_rewards", source)
         self.assertIn("self.rewards = ATDogDogW1RewardsCfg()", source)
 
-    def test_staged_speed_preserves_climb_until_last_wheel_passes(self):
+    def test_wall_distance_only_affects_reward(self):
         class Command:
             def _update_command(self):
                 pass
@@ -188,22 +189,20 @@ class WallTest(unittest.TestCase):
         exec(compile(tree, "commands.py", "exec"), ns)
         cls = ns["DogW1WallVelocityCommand"]
         cmd = cls.__new__(cls)
+        cmd.pending_wall_pose = None
         cmd.wall_episode = self.wall_episode
         cmd.feet = [0, 1, 2, 3]
         cmd.robot = self.env.scene["robot"]
         cmd._env = self.env
         self.env.cfg = SimpleNamespace(wall_x=1.04, wall_thickness=.08, wall_wheel_radius=.08,
-                                       wall_braking_distance=.4, wall_recovery_distance=.3, wall_landing_speed=.10)
-        cmd.approach_speed = torch.tensor([.4, .4])
-        cmd.climb_speed = torch.tensor([.16, .16])
-        cmd.vel_command_b = torch.zeros(2, 3)
-        # 第二档按平方 ramp: approach=0.5 -> 0.25 -> .16 + (.4-.16)*.25 = .22
-        for front, hind, expected in [(.4, .0, .4), (.72, .2, .22), (1.3, .8, .16),
-                                      (1.7, 1.31, .13), (2., 1.6, .10)]:
+                                       wall_braking_distance=.4)
+        cmd.vel_command_b = torch.tensor([[.16, 0., 0.], [.24, 0., 0.]])
+        for front, hind, expected in [(.4, .0, 0.), (.72, .2, .75), (1.3, .8, 1.), (2., 1.6, 1.)]:
             self.data.body_pos_w[:, :2, 0] = front
             self.data.body_pos_w[:, 2:, 0] = hind
             cmd._update_command()
-            np.testing.assert_allclose(np.asarray(cmd.vel_command_b[:, 0]), expected, atol=1e-6)
+            np.testing.assert_allclose(np.asarray(cmd.vel_command_b[:, 0]), [.16, .24], atol=1e-6)
+            np.testing.assert_allclose(np.asarray(cmd.climb_fraction), expected, atol=1e-6)
 
     def test_wall_speed_limits_and_simultaneous_success(self):
         cmd = SimpleNamespace(wall_episode=self.wall_episode, command=torch.zeros(2, 3))
