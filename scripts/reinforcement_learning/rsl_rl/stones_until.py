@@ -90,11 +90,26 @@ def main():
         runner.load(args.checkpoint, weights_only=args.flat_init, allow_observation_migration=not args.evaluate_only)
         print(f"[初始化] {args.checkpoint} 仅加载权重={args.flat_init} 当前轮次={runner.current_learning_iteration}", flush=True)
         if not args.evaluate_only:
-            # 仅提高腿部探索，最后四维轮速沿用原来的噪声上限。
-            runner.cfg["training_start_max_std"] = .32 if runner.current_learning_iteration < 1900 else .23
-            runner.max_wheel_std = .18
-            with torch.no_grad():
-                runner.alg.actor_critic.std[:12].clamp_(min=.28 if runner.current_learning_iteration < 1900 else .17)
+            if args.residual and runner.current_learning_iteration >= 3600:
+                # 残差微调阶段收敛学习率与探索噪声，保持在 tanh(residual/0.15) 线性区内。
+                runner.cfg["training_start_min_std"] = .06
+                runner.cfg["training_start_max_std"] = .15
+                runner.max_wheel_std = .12
+                runner.alg.learning_rate = 2e-5
+                runner.alg.min_learning_rate = 5e-6
+                runner.alg.max_learning_rate = 3e-5
+                runner.alg.entropy_coef = .0005
+                for group in runner.alg.optimizer.param_groups:
+                    group["lr"] = runner.alg.learning_rate
+                with torch.no_grad():
+                    runner.alg.actor_critic.std[:12].clamp_(max=.15)
+                    runner.alg.actor_critic.std[-4:].clamp_(max=.12)
+            else:
+                # 仅提高腿部探索，最后四维轮速沿用原来的噪声上限。
+                runner.cfg["training_start_max_std"] = .32 if runner.current_learning_iteration < 1900 else .23
+                runner.max_wheel_std = .18
+                with torch.no_grad():
+                    runner.alg.actor_critic.std[:12].clamp_(min=.28 if runner.current_learning_iteration < 1900 else .17)
         cmd = env.unwrapped.command_manager.get_term("base_velocity")
         assert "contact_forces" not in env.unwrapped.scene.sensors
         print("[固定六桩] 无接触传感器，按轮胎碰撞凸包、轮轴位姿和垂向速度评估贴地，按里程换步。", flush=True)
@@ -129,6 +144,11 @@ def main():
         cycle = 0
         while True:
             iteration = runner.current_learning_iteration
+            if cycle and args.residual:
+                from robot_lab.him.exporter import export_him_policy_as_jit, export_him_deployment_metadata
+                output = folder / f"exported_{iteration}"
+                export_him_policy_as_jit(model, str(output))
+                export_him_deployment_metadata(model, env, str(output))
             for trial in range(2):
                 seed = (900001 + 2 * iteration if args.eval_seed is None else args.eval_seed) + trial
                 if args.compare_residual:
@@ -155,10 +175,16 @@ def main():
                         return
                     continue
                 verified = result["single_swing_passed"]
+                if trial == 0:
+                    first_verified = verified
                 if 5 * verified <= 4 * result["episodes"]:
-                    break
+                    if not args.one_block:
+                        break
             else:
-                if args.one_block and not cycle and not args.evaluate_only:
+                if args.one_block and 5 * min(first_verified, verified) <= 4 * result["episodes"]:
+                    if cycle or args.evaluate_only:
+                        return
+                elif args.one_block and not cycle and not args.evaluate_only:
                     print("[六桩] 初始权重已达标，按 --one_block 继续训练一段。", flush=True)
                 else:
                     (folder / "passed.json").write_text(json.dumps(result, indent=2))

@@ -10,11 +10,11 @@ from .commands import DogW1FlatVelocityCommand
 from .flat_env_cfg import ATDogDogW1FlatEnvCfg
 from .rewards import standing_joint_velocity, standing_posture
 from .stones_rewards import FlatPhaseContact
-from .stones_layout import HEIGHT
+from .stones_layout import HEIGHT, PLATFORM_SIZE, START_X
 from .stones_balance import balance_cost, landing_bonus, update_coverage, support_margin
 
 # 三组固定尺寸碰撞体按课程选择，未启用的盒体移到地面以下。
-SIZES = (1.2, 1.2) + (.29,) * 2 + (.26,) * 4 + (.20,) * 8
+SIZES = (PLATFORM_SIZE, PLATFORM_SIZE) + (.29,) * 2 + (.26,) * 4 + (.20,) * 8
 WHEELS = [leg + "_foot" for leg in ("FL", "FR", "RL", "RR")]
 
 
@@ -145,12 +145,18 @@ class StonesCommand(DogW1FlatVelocityCommand):
         super()._update_command()
         data = self.robot.data
         pos = data.root_pos_w - self._env.scene.env_origins
+        yaw = data.heading_w
+        if hasattr(self, "lidar_pose"):
+            self.sample_lidar()
+            pos, yaw = self.lidar_pose[:, :3], self.lidar_pose[:, 3]
         # 固定六桩的任务目标和换步只依赖里程，不读取 2 N 接触力或踩桩确认。
         gate_pos = pos.clone()
         if hasattr(self, "travel"):
             gate_pos[:, 0] = self.travel
+            # 新起台中心在首步预告线之后，先等待初始落地，再发首步指令。
+            self.plan.enabled = ~self.flat & (self.travel >= START_X)
         confirmed = self.plan.confirm(gate_pos)
-        self.target = self.plan.select(pos, data.heading_w)
+        self.target = self.plan.select(pos, yaw)
         self.reward_air = self.reward_air & self.plan.active & ~confirmed
         self.reward_stable = torch.where(self.plan.active & ~confirmed, self.reward_stable, 0)
         exit_x = self.box[:, 1, 0] - self.box[:, 1, 2] / 2
@@ -200,7 +206,7 @@ def first_step(env):
 def crossed(env):
     cmd = command(env)
     data = cmd.robot.data
-    on_end = (wheel_positions(env)[:, :, :2] - cmd.box[:, 1:2, :2]).abs().amax((1, 2)) < .57
+    on_end = (wheel_positions(env)[:, :, :2] - cmd.box[:, 1:2, :2]).abs().amax((1, 2)) < cmd.box[:, 1, 2] / 2 - .03
     stable = on_end & cmd.loaded().all(1) & (data.root_lin_vel_b.norm(dim=1) < .1)
     stable &= (data.projected_gravity_b[:, 2] < -.95) & ~cmd.flat
     cmd.hold = torch.where(stable, cmd.hold + 1, 0)
@@ -287,7 +293,7 @@ def step_reward(env):
     tripod = (stance | requested).all(1)
     valid_support = tripod & ~cmd.ended & ~fall
     raised = ~contact & (feet[:, :, 2] > .2965)
-    moving = ~cmd.flat & (x > .08) & (x < 2.95)
+    moving = ~cmd.flat & (x > START_X + .08) & (x < 2.95)
     violation = moving & raised.any(1) & (~tripod | (raised & ~requested).any(1))
     value += 2*delta * valid_support
     # 所有步共用里程参考。滚动和摆动误差只参与打分，不给策略喂仿真轮心。
@@ -352,6 +358,12 @@ def step_reward(env):
     value += valid_support * new_stone.float().sum(1) * 4.
     central = (clearance[:, :, 8:14] / half[:, None, 8:14]).clamp(0., 1.)
     landed = new_support[:, :, 8:14]
+    if hasattr(cmd, "travel"):
+        # 同桩交接必有纵向偏置，单独按横向桩心打分。首次稳定落脚奖励一次，持续支撑按时间扣分。
+        dy = (feet[:, :, None, 1] - cmd.box[:, None, 8:14, 1]).abs()
+        centered = torch.exp(-(dy / .030).square())
+        value += 10. * valid_support * (landed * centered).sum((1, 2))
+        value -= 6. * env.step_dt * (top_contact * (dy / .040).square()).sum((1, 2))
     y = cmd.robot.data.root_pos_w[:, 1] - env.scene.env_origins[:, 1]
     vy = cmd.robot.data.root_lin_vel_w[:, 1]
     bonus = landing_bonus(new_stone, landed, central, grounded, y) * valid_support

@@ -54,7 +54,7 @@ def main():
             torch.testing.assert_close(radii, torch.full_like(radii, .07876), atol=.001, rtol=0.)
             torch.testing.assert_close(widths, torch.full_like(widths, .044), atol=.001, rtol=0.)
             assert cmd.full_elevation.shape == (86, 24)
-            assert (cmd.full_elevation == .20).sum() == 2 * 24**2 + 6 * 4**2
+            assert (cmd.full_elevation == .20).sum() == 2 * 16**2 + 6 * 4**2
             pose = env.critic_term_slices["map_pose"]
             target = env.critic_term_slices["single_target"]
             torch.testing.assert_close(exported.terrain_encoder.centers, cmd.plan.points.reshape(1, -1))

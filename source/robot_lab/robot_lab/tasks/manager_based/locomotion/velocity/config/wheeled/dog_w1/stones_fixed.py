@@ -10,7 +10,7 @@ from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_apply_inverse
 
 from .actions import DogW1WheelVelocityAction
-from .stones_layout import CELL, FULL_MIN, FULL_SHAPE, STONE_SIZE, PLATFORM_SIZE, END_X, HEIGHT
+from .stones_layout import CELL, FULL_MIN, FULL_SHAPE, STONE_SIZE, PLATFORM_SIZE, START_X, END_X, HEIGHT
 from .stones_observations import StonesMap
 from .stones_perception import FIXED_TOPS, FixedTarget
 from .stones_ppo import WHEELS, StonesCommand, StonesPPOEnvCfg, command
@@ -20,8 +20,11 @@ def map_pose(env):
     """仿真以机身位姿模拟雷达定位经外参补偿后的输出，地面为 z=0。"""
     cmd = command(env)
     data = cmd.robot.data
-    xyz = data.root_pos_w - env.scene.env_origins
-    yaw = data.heading_w[:, None]
+    if hasattr(cmd, "lidar_pose"):
+        xyz, yaw = cmd.lidar_pose[:, :3], cmd.lidar_pose[:, 3:]
+    else:
+        xyz = data.root_pos_w - env.scene.env_origins
+        yaw = data.heading_w[:, None]
     return torch.cat((xyz, yaw.cos(), yaw.sin()), 1).masked_fill(cmd.flat[:, None], 0.)
 
 
@@ -150,13 +153,28 @@ class FixedStonesCommand(StonesCommand):
         stone = ~self.flat[ids]
         selected = ids[stone]
         pose = self.robot.data.root_state_w[selected, :7].clone()
-        pose[:, :3] = origins[stone] + pose.new_tensor([0., 0., .55])
+        pose[:, :3] = origins[stone] + pose.new_tensor([START_X, 0., .55])
         pose[:, 3:] = pose.new_tensor([1., 0., 0., 0.])
+        if hasattr(self, "lidar_pose"):
+            # 只重置本批过桩环境，历史不能混入上个回合的终台位置。
+            cfg = self._env.cfg
+            offset = torch.empty_like(pose[:, :3]).uniform_(-1., 1.) * pose.new_tensor(cfg.start_xy_yaw)
+            pose[:, :2] += offset[:, :2]
+            half = offset[:, 2] * .5
+            pose[:, 3], pose[:, 6] = half.cos(), half.sin()
+            self.pose_bias[selected] = torch.empty_like(pose[:, :4]).uniform_(-1., 1.) * self.bias_limit
+            self.pose_delay[selected] = torch.randint(cfg.lidar_delay_ticks + 1, (len(selected),), device=self.device)
+            self.pose_drift[selected] = 0.
+            initial = torch.cat((pose[:, :3] - origins[stone], offset[:, 2:]), 1) + self.pose_bias[selected]
+            initial[:, :3] += torch.randn_like(offset) * self.pose_std
+            self.pose_history[selected] = initial[:, None]
+            self.lidar_pose[selected] = initial
         if len(selected):
             self.robot.write_root_pose_to_sim(pose, env_ids=selected)
         self.best[ids] = self.anchor[ids] = 0.
         self.box[ids, :, 3:] = -2.
         self.box[selected, :2, 3] = self.box[selected, 8:14, 3] = 0.
+        self.box[selected, 0, 0] = START_X
         self.box[selected, 1, 0] = END_X
         self.box[selected, 8:14, :2] = self.centers[selected, :, :2]
         self.box[ids, :, 4] = self.box[ids, :, 3] + HEIGHT
@@ -197,7 +215,8 @@ class FixedStonesEnvCfg(StonesPPOEnvCfg):
         self.actions.joint_pos.class_type = JointPositionAction
         self.actions.joint_vel.class_type = RelayWheelAction
         self.stones_elevation_contract = {
-            "frame": "start_platform_center_xy_floor_z_forward_left_up",
+            "frame": "plum_piles_xy_floor_z_forward_left_up",
+            "platform_centers_x_m": [START_X, END_X], "platform_size_m": PLATFORM_SIZE,
             "cell_size_m": CELL, "full_shape_xy": list(FULL_SHAPE), "full_min_xy_m": list(FULL_MIN),
             "fixed_tops_m": [list(p) for p in FIXED_TOPS],
             "map_pose": ["base_x_m", "base_y_m", "base_z_m", "cos_yaw", "sin_yaw"],

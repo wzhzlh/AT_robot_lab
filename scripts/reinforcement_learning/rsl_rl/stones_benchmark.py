@@ -27,12 +27,14 @@ def benchmark(runner, seed, rounds=2, full_flat=False):
     counts = torch.zeros(8, device=raw.device, dtype=torch.long)
     flat_counts = torch.zeros(3, device=raw.device, dtype=torch.long)
     flat_steps = []
+    support_y, landing_y = [], []
     # 用动作执行前的步号归因。第 17 个桶记录换步全部结束后的滚动。
     faults = torch.zeros(2, 17, 4, device=raw.device, dtype=torch.long)
     try:
         for r in range(rounds):
             obs, _ = env.reset()
-            assert torch.allclose(cmd.box[group, 1, 0], torch.full_like(cmd.speed[group], 3.1))
+            assert (cmd.box[group, 0, 0] == .20).all() and (cmd.box[group, 1, 0] == 2.90).all()
+            assert (cmd.box[group, :2, 2] == .80).all()
             assert (cmd.box[group, 8:14, 4] == .2).all()
             if hasattr(cmd, "centers"):
                 assert (cmd.box[group, 8:14, 2] == .20).all()
@@ -44,6 +46,7 @@ def benchmark(runner, seed, rounds=2, full_flat=False):
             fixed = hasattr(cmd, "centers")
             ever = torch.zeros(raw.num_envs, 6, dtype=torch.bool, device=raw.device)
             prior = torch.zeros(raw.num_envs, 4, 6, dtype=torch.bool, device=raw.device)
+            touched = torch.zeros_like(prior)
             peaks = torch.zeros_like(cmd.speed)
             result = torch.zeros(raw.num_envs, 10, device=raw.device)
             middle = torch.zeros_like(active)
@@ -92,12 +95,20 @@ def benchmark(runner, seed, rounds=2, full_flat=False):
                 z = (feet[:, :, None, 2] - .0765 - boxes[..., 4]).abs()
                 loaded = cmd.loaded()
                 support = loaded[:, :, None] & (xy < boxes[..., 2] / 2) & (z < .02)
+                # 每轮每桩首次连续两帧贴地记一次落脚。正误差为向场地中线内偏。
+                on_top = support & active[:, None, None]
+                first = on_top & prior & ~touched
+                touched |= first
+                dy = (boxes[..., 1] - feet[:, :, None, 1]) * boxes[..., 1].sign()
+                inward = (dy * on_top).sum(2)
+                support_y.append(inward.masked_fill(~on_top.any(2), torch.nan))
+                landing_y.append(inward.masked_fill(~first.any(2), torch.nan))
                 ever |= (prior & support).any(1)
                 prior = support
                 peaks = torch.maximum(peaks, data.root_pos_w[:, 0] - raw.scene.env_origins[:, 0])
                 base = data.root_pos_w - raw.scene.env_origins
                 # 不计初始落地、重置帧和掉落后的空转。用动作执行前的目标检查实际抬腿。
-                moving = active & (base[:, 0] > .08) & (base[:, 0] < 2.95) & (feet[:, :, 2].amin(1) > .18)
+                moving = active & (base[:, 0] > cmd.box[:, 0, 0] + .08) & (base[:, 0] < 2.95) & (feet[:, :, 2].amin(1) > .18)
                 raised = (feet[:, :, 2] > .2965) & ~loaded
                 swing = raised.any(1) & moving
                 launch = cmd.target[:, :4].bool() & ~requested
@@ -165,7 +176,16 @@ def benchmark(runner, seed, rounds=2, full_flat=False):
                      "issued", "issued_unsettled", "under_three"), counts.tolist()))
     tilt, timeout, other = flat_counts.tolist()
     flat_total = (raw.num_envs - n) * rounds
-    return dict(flat_episodes=flat_total, flat_observed_steps=flat_steps, flat_bad_orientation=tilt,
+    lateral = {}
+    for label, samples in (("landing", landing_y), ("support", support_y)):
+        values = torch.cat(samples) * 1000.
+        valid = values[values.isfinite()]
+        if valid.numel():
+            lateral[label] = dict(count=valid.numel(), inward_mm=valid.mean().item(),
+                                  mae_mm=valid.abs().mean().item(), p95_mm=valid.abs().quantile(.95).item(),
+                                  peak_mm=valid.abs().max().item(),
+                                  leg_inward_mm=(values.nansum(0) / values.isfinite().sum(0).clamp_min(1)).tolist())
+    return dict(wheel_y=lateral, flat_episodes=flat_total, flat_observed_steps=flat_steps, flat_bad_orientation=tilt,
                 flat_other_failures=other, flat_timeouts=timeout, flat_survived=flat_total-tilt-other,
                 off_target_by_step_leg=faults[0].tolist(), missing_support_by_step_leg=faults[1].tolist(),
                 rr_support_frames=rr_support.tolist(), step_stats=dict(zip(("raised", "hit", "all_loaded", "confirmed", "settled"), milestones.tolist())),

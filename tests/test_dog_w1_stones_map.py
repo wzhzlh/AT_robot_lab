@@ -69,15 +69,17 @@ class DrawingTests(unittest.TestCase):
         meshes, origin = terrain.stones_mesh(1., SimpleNamespace(size=(8., 8.)))
         blocks = np.array([mesh.bounds for mesh in meshes[1:]])
         self.assertEqual(len(blocks), 8)
-        np.testing.assert_allclose(blocks[[0, -1], 1] - blocks[[0, -1], 0], [[1.2, 1.2, .2]] * 2)
+        np.testing.assert_allclose(blocks[[0, -1], 1] - blocks[[0, -1], 0], [[.8, .8, .2]] * 2)
         np.testing.assert_allclose(blocks[1:-1, 1] - blocks[1:-1, 0], .2)
-        self.assertAlmostEqual(blocks[-1, 1, 0] - blocks[0, 0, 0], 4.3)
+        self.assertAlmostEqual(blocks[-1, 1, 0] - blocks[0, 0, 0], 3.5)
         for index, gap in [(1, .1), (2, .4)]:
             self.assertAlmostEqual(blocks[index, 0, 0] - blocks[0, 1, 0], gap)
         np.testing.assert_allclose(blocks[3:7, 0, 0] - blocks[1:5, 1, 0], .4)
         self.assertAlmostEqual(blocks[1, 0, 1] - blocks[2, 1, 1], .2)
         centers = blocks.mean(axis=1)
         np.testing.assert_allclose(centers + centers[::-1], np.tile(centers[0] + centers[-1], (8, 1)))
+        np.testing.assert_allclose((centers - origin)[[0, -1], 0], [.2, 2.9])
+        self.assertEqual(layout.FULL_SHAPE, (86, 24))
         xy = obs.grid_centers(layout.FULL_SHAPE, layout.FULL_MIN, "cpu").numpy() + origin[:2]
         inside = np.zeros(layout.FULL_SHAPE, dtype=bool)
         for lo, hi in blocks:
@@ -106,6 +108,8 @@ class DrawingTests(unittest.TestCase):
         self.assertFalse(front_lift[:, :2].any())
         self.assertTrue((front_x[:, :2] > layout.END_X - layout.PLATFORM_SIZE / 2).all())
         self.assertTrue((index[-1] == 4).all())
+        self.assertTrue(((px[-1] - layout.END_X).abs() < layout.PLATFORM_SIZE / 2 - .03).all())
+        self.assertTrue(((planner.first - layout.START_X).abs() < layout.PLATFORM_SIZE / 2).all())
         torch.testing.assert_close(px[-1], planner.last)
         self.assertAlmostEqual(float(x[-1]), STOP_X, places=5)
         self.assertEqual(float(ratio[-1]), 0.)

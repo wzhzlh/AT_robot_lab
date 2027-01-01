@@ -30,7 +30,9 @@ class FakeEnv:
         self.cmd.box[:, 8:14, 0] = torch.arange(6)*.3 + .8
         self.cmd.box[:, 8:14, 1] = torch.tensor([.2, -.2]*3)
         self.cmd.box[:, 8:14, 2] = self.cmd.box[:, 8:14, 4] = .2
-        self.cmd.box[:, 1, 0] = 3.1
+        self.cmd.box[:, 0, 0] = .20
+        self.cmd.box[:, 1, 0] = 2.90
+        self.cmd.box[:, :2, 2] = .80
         self.command_manager = SimpleNamespace(get_term=lambda _: self.cmd)
         self.termination_manager = SimpleNamespace(get_term=lambda _: torch.arange(20) != 2,
                                                    time_outs=torch.arange(20) == 3)
@@ -62,7 +64,10 @@ class TestBenchmark(unittest.TestCase):
             # 平地第一台在首轮第 2 帧和第 4 帧重复重置，只计一次。
             if env.i in (1, 3):
                 env._reset_idx(torch.tensor([13]))
-            return original(action)
+            result = original(action)
+            # 左右桩交替，12 台有效障碍环境的四个轮子都向内偏 20 mm。
+            env.cmd.robot.data.body_pos_w[1:13, :, 1] *= .9
+            return result
 
         env.step = step
         runner = SimpleNamespace(env=env, get_inference_policy=lambda: lambda _: None,
@@ -71,6 +76,11 @@ class TestBenchmark(unittest.TestCase):
         self.assertEqual(result["flat_episodes"], 14)
         self.assertEqual(result["flat_bad_orientation"], 14)
         self.assertEqual(result["flat_survived"], 0)
+        self.assertEqual(result["wheel_y"]["landing"]["count"], 2 * 12 * 4 * 6)
+        self.assertEqual(result["wheel_y"]["support"]["count"], 2 * 12 * 4 * 12)
+        for values in result["wheel_y"].values():
+            self.assertAlmostEqual(values["inward_mm"], 20., places=3)
+            self.assertAlmostEqual(values["p95_mm"], 20., places=3)
 
     def test_focus_step(self):
         result = dict(episodes=208, step_releases=[208, 208, 201, 190, 181, 175, 0],
@@ -89,7 +99,6 @@ class TestBenchmark(unittest.TestCase):
         env = FakeEnv()
         cmd = env.cmd
         cmd.centers = cmd.box[:, 8:14, :3].clone()
-        cmd.box[:, 1, 2] = 1.2
         cmd.box[:, 1, 4] = .2
         cmd.plan = SimpleNamespace(index=torch.full((20,), 15), order=torch.tensor([[3, 7]]*16))
         cmd.target[:, 3] = 1.

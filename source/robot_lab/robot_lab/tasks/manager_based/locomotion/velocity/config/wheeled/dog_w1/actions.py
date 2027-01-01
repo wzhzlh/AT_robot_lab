@@ -32,7 +32,7 @@ class DogW1PlannedJointPositionAction(JointPositionAction):
         self._hold = torch.zeros(env.num_envs, 4, 3, device=self.device)
 
     def track_wheels(self, x, px, lift, vx, origins, side, enable_support, park, bypass,
-                     height_error, impedance):
+                     height_error, impedance, landing, outward=0.):
         """共享的足端跟踪器。上层提供各轮参考位置、抬升比例和滚动速度。"""
         cmd = self._env.command_manager.get_term("base_velocity")
         data = self._asset.data
@@ -42,12 +42,15 @@ class DogW1PlannedJointPositionAction(JointPositionAction):
         dx = px - x[:, None]
         swing = (lift * 4).clamp_max(1)
         yaw = data.heading_w[:, None]
+        if hasattr(cmd, "lidar_pose"):
+            pos, yaw = cmd.lidar_pose[:, :3], cmd.lidar_pose[:, 3:]
+            feet = rel + pos[:, None]
         gravity = data.projected_gravity_b
         # 摆动时对准世界系落点，支撑时通过髋关节调节机身横移。
         goal = torch.stack((
             dx + side * .21 * yaw * swing,
-            side * .202 + pos[:, 1:2] * (.5 - 1.5 * swing) - swing * dx * yaw,
-            -.17 + CLEARANCE * lift + self.cfg.planner_tilt * (dx * gravity[:, :1] + side * .21 * gravity[:, 1:2]),
+            side * (.202 + swing * outward) + pos[:, 1:2] * (.5 - 1.5 * swing) - swing * dx * yaw,
+            -.17 + CLEARANCE * lift - cmd.shift_z + self.cfg.planner_tilt * (dx * gravity[:, :1] + side * .21 * gravity[:, 1:2]),
         ), dim=2)
         # 支撑轮向移重方向的反侧推地，摆动轮保持原图纸目标。
         goal[:, :, 0] -= (1. - swing)*cmd.shift_x
@@ -86,8 +89,6 @@ class DogW1PlannedJointPositionAction(JointPositionAction):
         stance = (lift == 0.) & (lift.amax(1, keepdim=True) > 0.)
         # 轨迹已到落点时维持三轮支撑预载，避免无接触反馈下对角轮卸载。
         requested = cmd.target[:, :4].bool()
-        end = cmd.plan.knots[cmd.plan.index.clamp_max(len(cmd.plan.order) - 1), 1]
-        landing = cmd.plan.active & (x >= end - .001)
         stance |= landing[:, None] & ~requested
         if cfg.support_preload > 0.:
             preload = cfg.support_preload + cfg.front_swing_preload * requested[:, :2].any(1, keepdim=True)
